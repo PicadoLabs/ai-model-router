@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { 
   ArrowRight, 
   Activity, 
@@ -32,10 +32,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
   const [liveTraffic, setLiveTraffic] = useState<TrafficItem[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string | undefined>();
   const [latestItem, setLatestItem] = useState<TrafficItem | null>(null);
-
+  const lastAnalyticsRefresh = useRef(0);
   useEffect(() => {
     fetchApi<ModelRecord[]>('/api/models').then(setModels).catch(console.error);
     fetchApi<ProviderInfo[]>('/api/providers').then(setProviders).catch(console.error);
+    lastAnalyticsRefresh.current = Date.now();
     fetchApi<SystemAnalytics>('/api/analytics').then(setAnalytics).catch(console.error);
     fetchApi<TrafficItem[]>('/api/traffic?limit=8').then(setLiveTraffic).catch(console.error);
 
@@ -46,9 +47,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
         setLiveTraffic((prev) => [item, ...prev.slice(0, 7)]);
         setSelectedModelId(item.selected_model);
         setLatestItem(item);
-        // Refresh analytics when a new request arrives
-        fetchApi<SystemAnalytics>('/api/analytics').then(setAnalytics).catch(console.error);
-      } catch (err) {
+        // Refresh analytics at most once every 3 seconds
+        const now = Date.now();
+
+        if (now - lastAnalyticsRefresh.current >= 3000) {
+          lastAnalyticsRefresh.current = now;
+          fetchApi<SystemAnalytics>('/api/analytics').then(setAnalytics).catch(console.error);
+      }
+    } catch (err) {
         console.error(err);
       }
     });
