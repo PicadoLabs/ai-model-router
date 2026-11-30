@@ -32,7 +32,7 @@ export const Analytics: React.FC = () => {
   // Cost Calculator State
   const [simMonthlyReqs, setSimMonthlyReqs] = useState<number>(25000);
   const [simAvgTokens, setSimAvgTokens] = useState<number>(800);
-  const [selectedBaseline, setSelectedBaseline] = useState<string>('gpt-4o');
+  const [selectedBaseline, setSelectedBaseline] = useState<string>('gpt-6.2-astra');
 
   useEffect(() => {
     fetchApi<SystemAnalytics>('/api/analytics').then(setAnalytics).catch(console.error);

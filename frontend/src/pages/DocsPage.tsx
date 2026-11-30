@@ -625,9 +625,9 @@ main();`
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               {[
-                { name: 'OpenAI', key: 'OPENAI_API_KEY', models: 'gpt-4o, gpt-4o-mini, o1-preview, o3-mini' },
-                { name: 'Anthropic', key: 'ANTHROPIC_API_KEY', models: 'claude-3-5-sonnet, claude-3-5-haiku' },
-                { name: 'Google Gemini', key: 'GEMINI_API_KEY', models: 'gemini-1.5-pro, gemini-1.5-flash' },
+                { name: 'OpenAI', key: 'OPENAI_API_KEY', models: 'gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra' },
+                { name: 'Anthropic', key: 'ANTHROPIC_API_KEY', models: 'claude-opus-5.5, claude-sonnet-5.5' },
+                { name: 'Google Gemini', key: 'GEMINI_API_KEY', models: 'gemini-4-neon, gemini-4-hydrogen' },
                 { name: 'DeepSeek', key: 'DEEPSEEK_API_KEY', models: 'deepseek-chat-v3, deepseek-reasoner-r1' },
                 { name: 'Groq', key: 'GROQ_API_KEY', models: 'groq-llama-3.3-70b, groq-mixtral-8x7b' },
                 { name: 'Ollama', key: 'OLLAMA_BASE_URL', models: 'qwen2.5-coder, llama3, mistral (Local zero-cost)' },

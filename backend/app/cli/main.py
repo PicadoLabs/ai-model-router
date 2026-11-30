@@ -339,7 +339,7 @@ def benchmark(
     dataset: str = typer.Option("gsm8k", "--dataset", "-d", help="Benchmark dataset: gsm8k, humaneval, mmlu, or custom JSON/JSONL file path"),
     limit: int = typer.Option(10, "--limit", "-n", help="Number of benchmark samples to evaluate"),
     policy: str = typer.Option("all", "--policy", "-p", help="Routing policy to evaluate ('all' or specific e.g. balanced, cost_optimized)"),
-    baseline: str = typer.Option("gpt-4o", "--baseline", "-b", help="Baseline frontier model ID for comparison"),
+    baseline: str = typer.Option("gpt-6.2-astra", "--baseline", "-b", help="Baseline frontier model ID for comparison"),
     format: str = typer.Option("table", "--format", "-f", help="Output format: table, markdown, json"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="File path to save results (Markdown or JSON)"),
     json_output: bool = typer.Option(False, "--json", "-j", help="Output raw JSON instead of formatted tables"),

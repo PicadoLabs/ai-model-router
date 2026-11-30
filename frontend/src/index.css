@@ -24,32 +24,32 @@
   --font-sans: "Geist Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
-/* ─── Light Theme (Magpie Light) ─── */
+/* ─── Light Theme ─── */
 :root {
-  --theme-bg-primary: #F5F7FA;
-  --theme-bg-secondary: #EDF0F5;
+  --theme-bg-primary: #F8FAFC;
+  --theme-bg-secondary: #F1F5F9;
   --theme-bg-card: #FFFFFF;
-  --theme-bg-card-hover: #F8FAFB;
-  --theme-border-subtle: #D8DEE8;
-  --theme-border-active: #B4BDC9;
-  --theme-text-primary: #1A2233;
-  --theme-text-muted: #5A6A7E;
-  --theme-text-dim: #8393A7;
-  --theme-accent-primary: #3570D4;
+  --theme-bg-card-hover: #F8FAFC;
+  --theme-border-subtle: #E2E8F0;
+  --theme-border-active: #CBD5E1;
+  --theme-text-primary: #0F172A;
+  --theme-text-muted: #475569;
+  --theme-text-dim: #94A3B8;
+  --theme-accent-primary: #2563EB;
 }
 
-/* ─── Dark Theme (Magpie Dark) ─── */
+/* ─── Dark Theme ─── */
 .dark {
-  --theme-bg-primary: #0E1219;
-  --theme-bg-secondary: #141B25;
-  --theme-bg-card: #1A2230;
-  --theme-bg-card-hover: #1F2B3B;
-  --theme-border-subtle: #243040;
-  --theme-border-active: #324358;
-  --theme-text-primary: #E2E8F0;
-  --theme-text-muted: #8B98A5;
-  --theme-text-dim: #5A6A7E;
-  --theme-accent-primary: #3B7EE0;
+  --theme-bg-primary: #070B14;
+  --theme-bg-secondary: #0D1320;
+  --theme-bg-card: #121A2B;
+  --theme-bg-card-hover: #192338;
+  --theme-border-subtle: #1F2D45;
+  --theme-border-active: #2E4266;
+  --theme-text-primary: #F1F5F9;
+  --theme-text-muted: #94A3B8;
+  --theme-text-dim: #64748B;
+  --theme-accent-primary: #2563EB;
 }
 
 body {

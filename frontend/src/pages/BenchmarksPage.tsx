@@ -21,7 +21,7 @@ export const BenchmarksPage: React.FC = () => {
   const [datasets, setDatasets] = useState<any[]>([]);
   const [selectedDataset, setSelectedDataset] = useState<string>('gsm8k');
   const [sampleLimit, setSampleLimit] = useState<number>(5);
-  const [baselineModel, setBaselineModel] = useState<string>('gpt-4o');
+  const [baselineModel, setBaselineModel] = useState<string>('gpt-6.2-astra');
   const [models, setModels] = useState<ModelRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [report, setReport] = useState<BenchmarkReport | null>(null);
@@ -126,9 +126,9 @@ export const BenchmarksPage: React.FC = () => {
             onChange={(e) => setBaselineModel(e.target.value)}
             className="w-full rounded-xl border border-border-subtle bg-bg-card px-3 py-2.5 text-text-primary outline-none focus:border-accent-primary transition-all"
           >
-            <option value="gpt-4o">gpt-4o (OpenAI)</option>
-            <option value="claude-3-5-sonnet">claude-3-5-sonnet (Anthropic)</option>
-            <option value="gemini-1.5-pro">gemini-1.5-pro (Google)</option>
+            <option value="gpt-6.2-astra">gpt-6.2-astra (OpenAI)</option>
+            <option value="claude-sonnet-5.5">claude-sonnet-5.5 (Anthropic)</option>
+            <option value="gemini-4-neon">gemini-4-neon (Google)</option>
             <option value="deepseek-chat">deepseek-chat (DeepSeek)</option>
           </select>
         </div>

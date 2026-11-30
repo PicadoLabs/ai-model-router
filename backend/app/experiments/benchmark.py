@@ -514,7 +514,7 @@ class BenchmarkRunner:
         limit: int = 10,
         policies_to_test: Optional[List[str]] = None,
         models_to_test: Optional[List[str]] = None,
-        baseline_model: str = "gpt-4o",
+        baseline_model: str = "gpt-6.2-astra",
     ) -> ParetoBenchmarkReport:
         """
         Runs candidate policies and baseline models against the dataset,
@@ -547,7 +547,7 @@ class BenchmarkRunner:
             policies_to_test = ["balanced", "cost_optimized", "speed_optimized", "quality_first"]
 
         if not models_to_test:
-            models_to_test = [baseline_model, "gpt-4o-mini", "claude-3-5-sonnet", "deepseek-chat", "llama-3-8b"]
+            models_to_test = [baseline_model, "gpt-6.2-sol", "claude-sonnet-5.5", "deepseek-chat", "llama-3-8b"]
             # Ensure unique and exists in model registry
             models_to_test = [m for m in dict.fromkeys(models_to_test) if m in model_dict]
 

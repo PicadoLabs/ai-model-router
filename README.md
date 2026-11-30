@@ -10,7 +10,7 @@ Intelligent, explainable, cost- and latency-aware LLM request routing platform, 
 ---
 
 ## The Real-World Problem
-Companies building AI applications face ballooning API costs, rate limits, and latency spikes. They want to use large models (like GPT-4o, Claude 3.5 Sonnet, or JEV reasoning models) for complex reasoning, but cheaper/faster models (like Llama 3 or Haiku) for simple tasks. Manually writing logic to route these requests is brittle and hard to maintain.
+Companies building AI applications face ballooning API costs, rate limits, and latency spikes. They want to use frontier models (like GPT-6.2 Astra, Claude Opus 5.5, or Gemini 4 Neon) for complex reasoning, but faster/cheaper models (like GPT-6.2 Sol, Gemini 4 Hydrogen, or Llama 3.3) for simple tasks. Manually writing logic to route these requests is brittle and hard to maintain.
 
 ## Why it's Unique (The "Edge")
 - **The "Traffic Control Room":** A stunning frontend UI that makes routing decisions transparent and explainable. You don't just route; you see *why* a request went to a specific model.
@@ -293,7 +293,7 @@ curl http://127.0.0.1:8000/metrics
 ```bash
 curl -X POST http://127.0.0.1:8000/api/benchmarks/run \
   -H "Content-Type: application/json" \
-  -d '{"dataset": "gsm8k", "limit": 10, "baseline_model": "gpt-4o"}'
+  -d '{"dataset": "gsm8k", "limit": 10, "baseline_model": "gpt-6.2-astra"}'
 ```
 
 ### 5. Export Historical Traffic (`GET /api/traffic/export`)

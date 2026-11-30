@@ -1171,7 +1171,7 @@ class BenchmarkRunRequest(BaseModel):
     limit: int = Field(10, ge=1, le=100)
     policies: Optional[List[str]] = None
     models: Optional[List[str]] = None
-    baseline_model: str = "gpt-4o"
+    baseline_model: str = "gpt-6.2-astra"
 
 
 @router.get("/api/benchmarks/datasets")
