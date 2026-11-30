@@ -7,6 +7,10 @@
 
 Intelligent, explainable, cost- and latency-aware LLM request routing platform, AI Traffic Control Room, and drop-in SDKs.
 
+<p align="center">
+  <img src="docs/demo.gif" alt="AI Model Router — Demo" width="900"/>
+</p>
+
 ---
 
 ## The Real-World Problem
