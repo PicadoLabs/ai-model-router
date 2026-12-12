@@ -52,6 +52,26 @@ def test_semantic_classifier_latency_under_10ms():
         assert res.task_type is not None
 
 
+def test_all_task_types_have_centroids():
+    classifier = SemanticEmbeddingClassifier()
+
+    for task_type in TaskType :
+        assert task_type in classifier._centroids
+
+
+def test_writing_and_long_context_classification():
+    classifier = SemanticEmbeddingClassifier()
+
+    writing_type = classifier.classify(
+        "Draft a clear email proposal and polish the tone and paragraph structures"
+    )
+    assert writing_type.task_type == TaskType.WRITING
+
+    long_context_type = classifier.classify(
+        "Crossreference the entire manuscript and logs across multifile sections to synthesize findings"
+    )
+    assert long_context_type.task_type == TaskType.LONG_CONTEXT
+
 @pytest.mark.asyncio
 async def test_api_route_with_semantic_analyzer_mode():
     transport = ASGITransport(app=app)

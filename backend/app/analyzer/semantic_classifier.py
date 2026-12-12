@@ -46,6 +46,12 @@ TASK_SEMANTIC_ANCHORS: Dict[TaskType, List[str]] = {
         "hindi", "russian", "portuguese", "italian", "arabic", "bilingual", "multilingual",
         "idiom", "localization", "dialect", "grammar", "phrasing"
     ],
+    TaskType.WRITING: [
+        "write", "draft", "essay", "article", "blog", "post", "copywriting",
+        "email", "newsletter", "proposal", "report", "documentation", "guide",
+        "manual", "edit", "rewrite", "proofread", "polish", "tone", "style",
+        "clarity", "paragraph", "introduction", "conclusion", "headline", "pitch"
+    ],
     TaskType.CREATIVE: [
         "story", "poem", "creative", "fiction", "novel", "rhyme", "metaphor",
         "character", "narrative", "dialogue", "brainstorm", "catchy", "tagline",
@@ -60,6 +66,12 @@ TASK_SEMANTIC_ANCHORS: Dict[TaskType, List[str]] = {
         "what", "who", "when", "where", "which", "is", "can", "tell", "describe",
         "information", "help", "question", "answer", "meaning", "definition", "fact"
     ],
+    TaskType.LONG_CONTEXT: [
+        "context", "longcontext", "document", "documents", "manuscript", "book",
+        "paper", "transcript", "logs", "codebase", "repository", "monorepo",
+        "entire", "fulltext", "multifile", "crossreference", "synthesize",
+        "needle", "haystack", "passage", "chapter", "section", "appendix", "corpus"
+    ]
 }
 
 
