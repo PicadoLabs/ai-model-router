@@ -117,13 +117,13 @@ async def test_benchmark_runner_execution():
         dataset_name="gsm8k",
         limit=2,
         policies_to_test=["balanced"],
-        models_to_test=["gpt-4o", "gpt-4o-mini"],
-        baseline_model="gpt-4o",
+        models_to_test=["mock-power", "mock-fast"],
+        baseline_model="mock-power",
     )
 
     assert report.dataset_name.startswith("GSM8K")
     assert report.sample_count == 2
-    assert report.baseline_model == "gpt-4o"
+    assert report.baseline_model == "mock-power"
     assert len(report.candidates) >= 2
     assert len(report.pareto_frontier) >= 1
     assert report.ascii_graph != ""
@@ -145,8 +145,8 @@ async def test_benchmark_api_endpoints():
             "dataset": "gsm8k",
             "limit": 2,
             "policies": ["balanced"],
-            "models": ["gpt-4o"],
-            "baseline_model": "gpt-4o",
+            "models": ["gpt-6.2-astra"],
+            "baseline_model": "gpt-6.2-astra",
         })
         assert r_run.status_code == 200
         data = r_run.json()
