@@ -2,18 +2,18 @@
 from app.storage.models import RoutingRuleRecord
 from app.models.schemas import RequestAnalysis
 
-def compare_numeric(actual: float, op: str, target: float, tol: float = 1e-9) -> bool :
-    if op == ">=" :
+def compare_numeric(actual: float, op: str, target: float, tol: float = 1e-9) -> bool:
+    if op == ">=":
         return actual >= target
-    if op == ">" :
+    if op == ">":
         return actual > target
-    if op == "<=" :
+    if op == "<=":
         return actual <= target
-    if op == "<" :
+    if op == "<":
         return actual < target 
-    if op == "==" :
+    if op == "==":
         return abs(actual - target) <= tol
-    if op == "!=" :
+    if op == "!=":
         return abs(actual - target) > tol
     return False
 

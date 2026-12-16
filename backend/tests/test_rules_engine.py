@@ -156,3 +156,16 @@ def test_rule_priority_disabled_and_invalid_value():
         current_budget_percent=20.0,
     )
     assert result == ("model", "high-m", "high")
+
+
+def test_complexity_not_equal():
+    rule_ne = _make_rule("complexity_ne", "complexity", "!=", "0.8", action_target="other-model")
+    analysis_diff = _make_analysis(complexity=0.5)
+    analysis_same = _make_analysis(complexity=0.8)
+
+    assert evaluate_routing_rules([rule_ne], analysis_diff) == (
+        "model",
+        "other-model",
+        "complexity_ne",
+    )
+    assert evaluate_routing_rules([rule_ne], analysis_same) == (None, None, None)
