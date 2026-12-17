@@ -2,6 +2,20 @@
 from app.storage.models import RoutingRuleRecord
 from app.models.schemas import RequestAnalysis
 
+def compare_numeric(actual: float, op: str, target: float, tol: float = 1e-9) -> bool:
+    if op == ">=":
+        return actual >= target
+    if op == ">":
+        return actual > target
+    if op == "<=":
+        return actual <= target
+    if op == "<":
+        return actual < target 
+    if op == "==":
+        return abs(actual - target) <= tol
+    if op == "!=":
+        return abs(actual - target) > tol
+    return False
 
 def evaluate_routing_rules(
     rules: List[RoutingRuleRecord],
@@ -34,37 +48,22 @@ def evaluate_routing_rules(
             val = analysis.complexity
             try:
                 target_num = float(target_val)
-                if op == ">=":
-                    matched = (val >= target_num)
-                elif op == ">":
-                    matched = (val > target_num)
-                elif op == "<=":
-                    matched = (val <= target_num)
-                elif op == "<":
-                    matched = (val < target_num)
-                elif op == "==":
-                    matched = (abs(val - target_num) < 0.01)
-            except ValueError:
+                matched = compare_numeric(val, op, target_num, tol=0.01)
+            except (ValueError, TypeError):
                 pass
 
         elif field in ("budget_percent", "monthly_budget_percent"):
             try:
                 target_num = float(target_val)
-                if op == ">=":
-                    matched = (current_budget_percent >= target_num)
-                elif op == ">":
-                    matched = (current_budget_percent > target_num)
-            except ValueError:
+                matched = compare_numeric(float(current_budget_percent), op, target_num)
+            except (ValueError, TypeError):
                 pass
 
         elif field == "context_size":
             try:
                 target_num = int(target_val)
-                if op == ">=":
-                    matched = (analysis.context_size >= target_num)
-                elif op == ">":
-                    matched = (analysis.context_size > target_num)
-            except ValueError:
+                matched = compare_numeric(float(analysis.context_size), op, float(target_num))
+            except (ValueError, TypeError):
                 pass
 
         if matched:
