@@ -7,6 +7,7 @@ import json
 import datetime
 import logging
 from collections import deque
+from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -238,7 +239,7 @@ def build_traffic_event_payload(req_record: RequestRecord) -> Dict[str, Any]:
     elif ts:
         timestamp_str = str(ts)
     else:
-        timestamp_str = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        timestamp_str = datetime.now(timezone.utc).isoformat()
 
     return {
         "request_id": req_record.request_id,
@@ -796,57 +797,98 @@ async def traffic_stream():
 
     return EventSourceResponse(in_memory_event_generator())
 
+
+TRAFFIC_EXPORT_FIELDS = [
+    "timestamp",
+    "request_id",
+    "prompt_preview",
+    "task_type",
+    "complexity",
+    "selected_model",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cost_saved",
+    "total_latency_ms",
+]
+
+
+def _serialize_traffic_row(record: RequestRecord) -> dict:
+    return {
+        "timestamp": record.timestamp.isoformat() if record.timestamp else "",
+        "request_id": record.request_id,
+        "prompt_preview": (record.prompt or "")[:200],
+        "task_type": record.task_type,
+        "complexity": record.complexity,
+        "selected_model": record.selected_model,
+        "input_tokens": record.input_tokens,
+        "output_tokens": record.output_tokens,
+        "total_tokens": record.total_tokens,
+        "cost_saved": record.cost_saved,
+        "total_latency_ms": record.total_latency_ms,
+    }
+
+
 @router.get("/api/traffic/export")
 async def export_traffic(
     format: str = Query("json", pattern="^(csv|json)$"),
+    limit: int = Query(1000, ge=1, le=5000),
+    start_date: Optional[datetime] = Query(None),
+    end_date: Optional[datetime] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    res = await db.execute(select(RequestRecord).order_by(desc(RequestRecord.timestamp)))
-    records = res.scalars().all()
-    fields = [
-        "timestamp",
-        "request_id",
-        "prompt_preview",
-        "task_type",
-        "complexity",
-        "selected_model",
-        "input_tokens",
-        "output_tokens",
-        "total_tokens",
-        "cost_saved",
-        "total_latency_ms",
-    ]
-    rows = [
-        {
-            "timestamp": record.timestamp.isoformat() if record.timestamp else "",
-            "request_id": record.request_id,
-            "prompt_preview": record.prompt[:200],
-            "task_type": record.task_type,
-            "complexity": record.complexity,
-            "selected_model": record.selected_model,
-            "input_tokens": record.input_tokens,
-            "output_tokens": record.output_tokens,
-            "total_tokens": record.total_tokens,
-            "cost_saved": record.cost_saved,
-            "total_latency_ms": record.total_latency_ms,
-        }
-        for record in records
-    ]
-
-    if format == "json":
-        return JSONResponse(
-            content=rows,
-            headers={"Content-Disposition": "attachment; filename=traffic-export.json"},
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise HTTPException(
+            status_code=400,
+            detail="start_date must be less than or equal to end_date",
         )
 
-    output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=fields)
-    writer.writeheader()
-    writer.writerows(rows)
+    stmt = select(RequestRecord)
+    if start_date is not None:
+        stmt = stmt.where(RequestRecord.timestamp >= start_date)
+    if end_date is not None:
+        stmt = stmt.where(RequestRecord.timestamp <= end_date)
+    stmt = stmt.order_by(desc(RequestRecord.timestamp)).limit(limit)
+
+    headers = {
+        "Content-Disposition": f"attachment; filename=traffic-export.{format}",
+    }
+
+    if format == "json":
+        async def json_generator():
+            stream = await db.stream_scalars(stmt.execution_options(yield_per=250))
+            yield "["
+            first = True
+            async for record in stream:
+                if not first:
+                    yield ","
+                first = False
+                yield json.dumps(_serialize_traffic_row(record))
+            yield "]"
+
+        return StreamingResponse(
+            json_generator(),
+            media_type="application/json",
+            headers=headers,
+        )
+
+    async def csv_generator():
+        stream = await db.stream_scalars(stmt.execution_options(yield_per=250))
+        header_buf = io.StringIO()
+        header_writer = csv.DictWriter(header_buf, fieldnames=TRAFFIC_EXPORT_FIELDS)
+        header_writer.writeheader()
+        yield header_buf.getvalue()
+
+        async for record in stream:
+            row_buf = io.StringIO()
+            row_writer = csv.DictWriter(row_buf, fieldnames=TRAFFIC_EXPORT_FIELDS)
+            row_writer.writerow(_serialize_traffic_row(record))
+            yield row_buf.getvalue()
+
     return StreamingResponse(
-        iter([output.getvalue()]),
+        csv_generator(),
         media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=traffic-export.csv"},
+        headers=headers,
     )
 
 
