@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sse_starlette.sse import EventSourceResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, func
 
 from app.storage.database import get_db, AsyncSessionLocal
 from app.storage.redis_client import get_redis
@@ -1005,19 +1005,26 @@ async def list_experiments(db: AsyncSession = Depends(get_db)):
 async def list_workspaces(db: AsyncSession = Depends(get_db)):
     res = await db.execute(select(WorkspaceRecord))
     workspaces = res.scalars().all()
-    results = []
-    for ws in workspaces:
-        # Calculate spend & request count for workspace
-        req_res = await db.execute(
-            select(
-                RequestRecord.estimated_cost,
-                RequestRecord.status,
-            ).filter_by(workspace_id=ws.id)
+    if not workspaces:
+        return []
+
+    workspace_ids = [ws.id for ws in workspaces]
+    agg_res = await db.execute(
+        select(
+            RequestRecord.workspace_id,
+            func.count(RequestRecord.request_id).label("total_requests"),
+            func.coalesce(func.sum(RequestRecord.estimated_cost), 0.0).label("total_spend"),
         )
-        req_rows = req_res.all()
-        total_requests = len(req_rows)
-        total_spend = sum(r[0] for r in req_rows if r[0])
-        results.append({
+        .where(RequestRecord.workspace_id.in_(workspace_ids))
+        .group_by(RequestRecord.workspace_id)
+    )
+    stats_by_workspace = {
+        row.workspace_id: (int(row.total_requests or 0), float(row.total_spend or 0.0))
+        for row in agg_res.all()
+    }
+
+    return [
+        {
             "id": ws.id,
             "name": ws.name,
             "description": ws.description,
@@ -1026,11 +1033,12 @@ async def list_workspaces(db: AsyncSession = Depends(get_db)):
             "rate_limit_rpm": ws.rate_limit_rpm,
             "rate_limit_tpm": ws.rate_limit_tpm,
             "is_active": ws.is_active,
-            "total_requests": total_requests,
-            "total_spend": round(total_spend, 6),
+            "total_requests": stats_by_workspace.get(ws.id, (0, 0.0))[0],
+            "total_spend": round(stats_by_workspace.get(ws.id, (0, 0.0))[1], 6),
             "created_at": ws.created_at.isoformat() if ws.created_at else None,
-        })
-    return results
+        }
+        for ws in workspaces
+    ]
 
 
 @router.post("/api/workspaces")
