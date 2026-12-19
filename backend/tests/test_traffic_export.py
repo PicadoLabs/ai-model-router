@@ -89,7 +89,7 @@ async def _insert_record(
         task_type="chat",
         complexity=complexity,
         routing_policy="balanced",
-        selected_model="gpt-4o-mini",
+        selected_model="gpt-6.2-sol",
         provider=provider,
         status="success",
         fallback_used=False,
