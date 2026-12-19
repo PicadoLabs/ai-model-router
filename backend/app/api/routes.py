@@ -1007,38 +1007,39 @@ async def list_workspaces(db: AsyncSession = Depends(get_db)):
     workspaces = res.scalars().all()
     if not workspaces:
         return []
-
-    workspace_ids = [ws.id for ws in workspaces]
+    
     agg_res = await db.execute(
         select(
             RequestRecord.workspace_id,
             func.count(RequestRecord.request_id).label("total_requests"),
             func.coalesce(func.sum(RequestRecord.estimated_cost), 0.0).label("total_spend"),
-        )
-        .where(RequestRecord.workspace_id.in_(workspace_ids))
-        .group_by(RequestRecord.workspace_id)
+        ).group_by(RequestRecord.workspace_id)
     )
     stats_by_workspace = {
         row.workspace_id: (int(row.total_requests or 0), float(row.total_spend or 0.0))
         for row in agg_res.all()
     }
 
-    return [
-        {
-            "id": ws.id,
-            "name": ws.name,
-            "description": ws.description,
-            "daily_budget": ws.daily_budget,
-            "monthly_budget": ws.monthly_budget,
-            "rate_limit_rpm": ws.rate_limit_rpm,
-            "rate_limit_tpm": ws.rate_limit_tpm,
-            "is_active": ws.is_active,
-            "total_requests": stats_by_workspace.get(ws.id, (0, 0.0))[0],
-            "total_spend": round(stats_by_workspace.get(ws.id, (0, 0.0))[1], 6),
-            "created_at": ws.created_at.isoformat() if ws.created_at else None,
-        }
-        for ws in workspaces
-    ]
+    items = []
+    for ws in workspaces:
+        total_requests, total_spend = stats_by_workspace.get(ws.id, (0,0.0))
+        items.append(
+            {
+                "id": ws.id,
+                "name": ws.name,
+                "description": ws.description,
+                "daily_budget": ws.daily_budget,
+                "monthly_budget": ws.monthly_budget,
+                "rate_limit_rpm": ws.rate_limit_rpm,
+                "rate_limit_tpm": ws.rate_limit_tpm,
+                "is_active": ws.is_active,
+                "total_requests": total_requests,
+                "total_spend": round(total_spend, 6),
+                "created_at": ws.created_at.isoformat() if ws.created_at else None,
+            }
+        )
+
+    return items
 
 
 @router.post("/api/workspaces")
