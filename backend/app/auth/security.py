@@ -14,6 +14,14 @@ from app.config.settings import get_settings
 settings = get_settings()
 
 
+LAST_USED_UPDATE_INTERVAL_SECONDS = 300.0
+
+def _normalize_utc(dt: datetime.datetime) -> datetime.datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
 class AuthContext(BaseModel):
     workspace_id: str = "default"
     api_key_id: Optional[str] = None
@@ -91,8 +99,12 @@ async def get_auth_context(
             )
 
         # Update last_used_at
-        api_key.last_used_at = now_utc
-        await db.commit()
+        # Throttle last_used_at writes to avoid SQLite lock contention
+        should_update_last_used = api_key.last_used_at is None or (
+            (now_utc - _normalize_utc(api_key.last_used_at)).total_seconds() > LAST_USED_UPDATE_INTERVAL_SECONDS)
+        if should_update_last_used:
+            api_key.last_used_at = now_utc
+            await db.commit()
 
         # Check Workspace
         ws_stmt = select(WorkspaceRecord).where(WorkspaceRecord.id == api_key.workspace_id)
