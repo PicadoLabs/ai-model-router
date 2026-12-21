@@ -1,0 +1,49 @@
+# AI Model Router
+
+> Open-source, self-hosted LLM request routing platform with a FastAPI backend, React Traffic Control Room UI, Typer CLI, and Python/TypeScript SDKs. Licensed under Apache 2.0 by PicadoLabs.
+
+## Documentation & Guides
+
+- [README.md](README.md): Project overview, setup, API, CLI, and SDK usage.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contributor workflow and guidelines.
+- [SECURITY.md](SECURITY.md): Security disclosure policy.
+- [AGENTS.md](AGENTS.md): Instructions, commands, and boundaries for AI coding agents.
+- [SKILLS.md](SKILLS.md): Step-by-step recipes for common development tasks.
+
+## Core Backend API (`backend/app/api/routes.py`)
+
+- `POST /api/route` — Dry-run routing decision and explanation.
+- `POST /api/route/run` — Route and execute prompt (non-streaming).
+- `POST /api/route/stream` — Route and stream response via SSE.
+- `POST /api/generate` — Route and generate (supports `stream` flag).
+- `GET /api/models`, `POST /api/models` — Model catalog.
+- `GET /api/providers` — Registered providers and health info.
+- `GET /api/policies` — Routing policy weight sets.
+- `GET /api/traffic` — Recent routed request records.
+- `GET /api/traffic/stream` — Live SSE traffic event stream.
+- `GET /api/traffic/export` — Streaming CSV/JSON export with `limit` (`1..5000`) and `start_date`/`end_date` filters.
+- `GET /api/decisions/{decision_id_or_request_id}` — Routing decision details.
+- `POST /api/feedback`, `GET /api/rl/stats` — Binary feedback and Thompson Sampling posterior stats.
+- `GET /api/analytics`, `GET /api/analytics/savings`, `GET /api/budgets` — Usage aggregates and budget status.
+- `GET /api/rules`, `POST /api/rules`, `PUT /api/rules/{rule_id}`, `DELETE /api/rules/{rule_id}` — Routing rule management.
+- `GET /api/workspaces`, `POST /api/workspaces`, `GET /api/workspaces/{id}`, `PUT /api/workspaces/{id}` — Workspace management.
+- `GET /api/keys`, `POST /api/keys`, `DELETE /api/keys/{id}` — API key management.
+- `GET /api/benchmarks/datasets`, `POST /api/benchmarks/run` — Benchmark evaluation endpoints.
+- `GET /api/health` — Service health check.
+- `GET /metrics`, `GET /api/metrics` — Prometheus metrics exposition.
+
+## CLI (`backend/app/cli/main.py`)
+
+- `modelrouter ui --open-browser` — Launch API and Traffic Control Room UI.
+- `modelrouter doctor` — Environment and provider diagnostics.
+- `modelrouter route "<prompt>"` — Dry-run routing inspection.
+- `modelrouter run "<prompt>"` — Route and execute prompt.
+- `modelrouter benchmark --dataset gsm8k --limit 10` — Run benchmark suite.
+- `modelrouter models` — List registered models.
+- `modelrouter traffic` — View recent traffic logs.
+- `modelrouter analytics` — View aggregate routing analytics.
+
+## SDKs
+
+- **Python (`sdk/python/`)**: `modelrouter-sdk` (`ModelRouter`, `AsyncModelRouter`).
+- **TypeScript (`sdk/typescript/`)**: `@picadolabs/modelrouter-sdk` (`ModelRouter`).
