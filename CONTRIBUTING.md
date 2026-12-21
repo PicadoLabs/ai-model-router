@@ -26,7 +26,7 @@ All contributors and maintainers are expected to adhere to the [Code of Conduct]
 ## 3. Local Setup & Installation
 1. Clone the repo.
 2. `cd AI Model Router`
-3. `pip install -r backend/requirements.txt`
+3. `pip install -e ".[test]"` (runtime + test dependencies; use `pip install -r requirements.txt` for runtime only)
 4. `cd frontend && npm install && cd ..`
 
 ## 4. Testing & Quality Verification
