@@ -584,6 +584,7 @@ class BenchmarkRunner:
         policies_to_test: Optional[List[str]] = None,
         models_to_test: Optional[List[str]] = None,
         baseline_model: str = "gpt-6.2-astra",
+        max_concurrency: int = 5,
     ) -> ParetoBenchmarkReport:
         """
         Runs candidate policies and baseline models against the dataset,
@@ -630,7 +631,7 @@ class BenchmarkRunner:
             # Ensure unique and exists in model registry
             models_to_test = [m for m in dict.fromkeys(models_to_test) if m in model_dict]
 
-        semaphore = asyncio.Semaphore(5)
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
         candidate_evals: List[CandidateEvaluation] = []
         # -------------------------------------------------------------
         # 1. Evaluate Static Baseline Models

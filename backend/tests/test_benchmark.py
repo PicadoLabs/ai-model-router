@@ -6,7 +6,6 @@ import asyncio
 from typer.testing import CliRunner
 from httpx import AsyncClient, ASGITransport
 from main import app
-from unittest.mock import AsyncMock, patch
 from app.experiments.benchmark import (
     BenchmarkRunner,
     CandidateEvaluation,
@@ -200,7 +199,7 @@ async def test_benchmark_bounded_concurrency(monkeypatch):
     )
 
     assert report.sample_count == 12
-    assert 1 <= max_observed <= 5
+    assert 2 <= max_observed <= 5
 
 
 def test_benchmark_cli_command():
