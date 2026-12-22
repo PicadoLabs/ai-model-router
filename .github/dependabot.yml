@@ -1,13 +1,13 @@
 version: 2
 updates:
   - package-ecosystem: "pip"
-    directory: "/"
+    directories: ["/", "/sdk/python"]
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
 
   - package-ecosystem: "npm"
-    directory: "/frontend"
+    directories: ["/frontend", "/sdk/typescript"]
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
