@@ -98,10 +98,9 @@ async def get_auth_context(
                 headers={"WWW-Authenticate": "ApiKey"},
             )
 
-        # Update last_used_at
         # Throttle last_used_at writes to avoid SQLite lock contention
         should_update_last_used = api_key.last_used_at is None or (
-            (now_utc - _normalize_utc(api_key.last_used_at)).total_seconds() > LAST_USED_UPDATE_INTERVAL_SECONDS)
+            (now_utc - _normalize_utc(api_key.last_used_at)).total_seconds() >= LAST_USED_UPDATE_INTERVAL_SECONDS)
         if should_update_last_used:
             api_key.last_used_at = now_utc
             await db.commit()
