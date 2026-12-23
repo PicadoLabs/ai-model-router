@@ -1,11 +1,12 @@
-import time
 import asyncio
-from typing import List, Optional, Tuple, Dict, Any
+import logging
+from typing import List, Optional, Tuple, Any
 from app.models.schemas import ProviderResponse, ModelMetadata
 from app.providers.registry import provider_registry
 from app.fallback.circuit_breaker import circuit_breaker
 from app.config.settings import get_settings
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 RETRYABLE_ERRORS = [
@@ -16,6 +17,7 @@ RETRYABLE_ERRORS = [
     "503",
     "service unavailable",
     "econnreset",
+    "connecterror",
 ]
 
 
@@ -25,6 +27,45 @@ def is_retryable(error_str: Optional[str]) -> bool:
     low = error_str.lower()
     return any(keyword in low for keyword in RETRYABLE_ERRORS)
 
+
+async def _invoke_provider(
+    provider: Any,
+    *,
+    provider_id: str,
+    model_id: str,
+    prompt: str,
+    system_prompt: Optional[str],
+    temperature: float,
+    stage: str,
+) -> ProviderResponse:
+    try:
+        return await provider.generate(
+            prompt=prompt,
+            model_id=model_id,
+            system_prompt=system_prompt,
+            temperature=temperature,
+        )
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        logger.warning(
+            "Provider generate failed (%s, provider=%s, model=%s): %s",
+            stage,
+            provider_id,
+            model_id,
+            err_msg,
+        )
+        return ProviderResponse(
+            content="",
+            model=model_id,
+            provider=provider_id,
+            finish_reason="error",
+            error=err_msg,
+            provider_latency_ms=0.0,
+            input_tokens=0,
+            output_tokens=0,
+            is_mock=False,
+        )
+    
 
 async def execute_with_fallback(
     prompt: str,
@@ -57,13 +98,16 @@ async def execute_with_fallback(
     if not circuit_breaker.is_available(current_provider_id):
         fallback_reason = f"Provider '{current_provider_id}' circuit breaker is OPEN."
         fallback_used = True
-    else:
+    elif provider is not None:
         for attempt in range(max_retries + 1):
-            resp = await provider.generate(
-                prompt=prompt,
+            resp = await _invoke_provider(
+                provider=provider,
+                provider_id=current_provider_id,
                 model_id=current_model_id,
+                prompt=prompt,
                 system_prompt=system_prompt,
                 temperature=temperature,
+                stage="primary",
             )
 
             if not resp.error and resp.finish_reason != "error":
@@ -93,22 +137,59 @@ async def execute_with_fallback(
     fallback_target = candidate_fallbacks[0] if candidate_fallbacks else None
 
     if fallback_target:
-        fb_provider = provider_registry.get_provider(fallback_target.provider) or provider_registry.get_provider("mock")
-        fb_resp = await fb_provider.generate(
-            prompt=prompt,
-            model_id=fallback_target.id,
-            system_prompt=system_prompt,
-            temperature=temperature,
-        )
-        if not fb_resp.error:
-            return fb_resp, True, original_model, f"Primary model failed: {fallback_reason} -> Fallback to {fallback_target.id}"
+        fb_provider_id = fallback_target.provider
+        fb_provider = provider_registry.get_provider(fb_provider_id)
+        if not fb_provider:
+            fb_provider = provider_registry.get_provider("mock")
+            fb_provider_id = "mock"
+
+        if fb_provider is not None:
+            fb_resp = await _invoke_provider(
+                fb_provider,
+                provider_id=fb_provider_id,
+                model_id=fallback_target.id,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                stage="fallback",
+            )
+            if not fb_resp.error and fb_resp.finish_reason != "error":
+                circuit_breaker.record_success(fb_provider_id)
+                return (
+                    fb_resp,
+                    True,
+                    original_model,
+                    f"Primary model failed: {fallback_reason} -> Fallback to {fallback_target.id}",
+                )
+            circuit_breaker.record_failure(fb_provider_id)
 
     # Step 3: Emergency Hard Mock fallback
     emergency_mock = provider_registry.get_provider("mock")
-    emergency_resp = await emergency_mock.generate(
-        prompt=prompt,
-        model_id="mock-balanced",
-        system_prompt=system_prompt,
-        temperature=temperature,
+    if emergency_mock is not None:
+        emergency_resp = await _invoke_provider(
+            emergency_mock,
+            provider_id="mock",
+            model_id="mock-balanced",
+            prompt=prompt,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            stage="emergency_mock",
+        )
+        return emergency_resp, True, original_model, f"Emergency fallback triggered due to: {fallback_reason}"
+
+    return (
+        ProviderResponse(
+            content="",
+            model="mock-balanced",
+            provider="mock",
+            finish_reason="error",
+            error=fallback_reason or "All providers unavailable.",
+            provider_latency_ms=0.0,
+            input_tokens=0,
+            output_tokens=0,
+            is_mock=True,
+        ),
+        True,
+        original_model,
+        f"Emergency fallback triggered due to: {fallback_reason}",
     )
-    return emergency_resp, True, original_model, f"Emergency fallback triggered due to: {fallback_reason}"
