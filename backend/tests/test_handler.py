@@ -277,4 +277,3 @@ async def test_missing_mock_provider_returns_structured_error(monkeypatch):
     assert resp.is_mock is True
     assert fallback_used is True
     assert original_model == "gpt-primary"
-    

@@ -65,7 +65,7 @@ async def _invoke_provider(
             output_tokens=0,
             is_mock=False,
         )
-    
+
 
 async def execute_with_fallback(
     prompt: str,
@@ -138,16 +138,18 @@ async def execute_with_fallback(
 
     if fallback_target:
         fb_provider_id = fallback_target.provider
+        fb_model_id = fallback_target.id
         fb_provider = provider_registry.get_provider(fb_provider_id)
         if not fb_provider:
             fb_provider = provider_registry.get_provider("mock")
             fb_provider_id = "mock"
+            fb_model_id = "mock-balanced"
 
         if fb_provider is not None:
             fb_resp = await _invoke_provider(
                 fb_provider,
                 provider_id=fb_provider_id,
-                model_id=fallback_target.id,
+                model_id=fb_model_id,
                 prompt=prompt,
                 system_prompt=system_prompt,
                 temperature=temperature,
