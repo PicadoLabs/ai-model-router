@@ -2,6 +2,7 @@ import pytest
 import os
 import json
 import tempfile
+import asyncio
 from typer.testing import CliRunner
 from httpx import AsyncClient, ASGITransport
 from main import app
@@ -152,6 +153,53 @@ async def test_benchmark_api_endpoints():
         data = r_run.json()
         assert data["sample_count"] == 2
         assert "pareto_frontier" in data
+
+
+@pytest.mark.asyncio
+async def test_benchmark_bounded_concurrency(monkeypatch):
+    in_flight = 0
+    max_observed = 0
+    lock = asyncio.Lock()
+
+    async def fake_execute_with_fallback(**kwargs):
+        nonlocal in_flight, max_observed
+        async with lock:
+            in_flight += 1
+            max_observed = max(max_observed, in_flight)
+        try:
+            await asyncio.sleep(0.02)
+            resp = type(
+                "Resp",
+                (),
+                {
+                    "provider_latency_ms": 10.0,
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "content": "#### 42",
+                    "is_mock": True,
+                },
+            )()
+            return resp, None, None, None
+        finally:
+            async with lock:
+                in_flight -= 1
+
+    monkeypatch.setattr("app.fallback.handler.execute_with_fallback", fake_execute_with_fallback)
+
+    bench = BenchmarkRunner()
+    samples = [{"id": f"s{i}", "prompt": f"q{i}", "task_type": "MATH", "expected_number": 42.0} for i in range(12)]
+    monkeypatch.setattr(bench, "load_dataset", lambda name, limit=10: ("Mock", samples))
+
+    report = await bench.run_benchmark(
+        dataset_name="gsm8k",
+        limit=12,
+        policies_to_test=["balanced"],
+        models_to_test=["mock-power"],
+        baseline_model="mock-power",
+    )
+
+    assert report.sample_count == 12
+    assert 2 <= max_observed <= 5
 
 
 def test_benchmark_cli_command():
