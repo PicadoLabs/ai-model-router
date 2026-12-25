@@ -1,0 +1,4 @@
+# Placeholder values in tests and docs examples, not real secrets
+55296b63d791b8919fc776f823edd7917e80744d:frontend/src/pages/StartPage.tsx:curl-auth-header:56
+55296b63d791b8919fc776f823edd7917e80744d:frontend/src/pages/DocsPage.tsx:curl-auth-header:141
+1e18c22a9c011fb9702d553dbb2cf942c0cbafeb:backend/tests/test_auth.py:generic-api-key:115
