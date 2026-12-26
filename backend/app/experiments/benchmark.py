@@ -508,6 +508,75 @@ class BenchmarkRunner:
             data = GSM8K_SUBSET[:limit]
             return f"GSM8K (Fallback: {e})", data
 
+    @staticmethod
+    async def _evaluate_sample_with_semaphore(
+        semaphore: asyncio.Semaphore,
+        *,
+        sample: Dict[str, Any],
+        model_id: str,
+        provider_id: str,
+        model_meta: Any,
+        all_models: List[Any],
+        routing_ms: float = 0.0,) -> Tuple[float, float, bool]:
+        from app.fallback.handler import execute_with_fallback
+        async with semaphore:
+            prompt = sample["prompt"]
+            task_type = sample.get("task_type", "GENERAL_QA")
+
+            resp, _, _, _ = await execute_with_fallback(
+                prompt=prompt,
+                selected_model_id=model_id,
+                selected_provider_id=provider_id,
+                all_models=all_models,
+            )
+
+            latency_ms = resp.provider_latency_ms + routing_ms
+            in_cost = (resp.input_tokens / 1000.0) * (model_meta.cost_per_input_token * 1000.0)
+            out_cost = (resp.output_tokens / 1000.0) * (model_meta.cost_per_output_token * 1000.0)
+            cost = in_cost + out_cost
+
+            is_corr, _ = evaluate_response_correctness(
+                task_type=task_type,
+                response_text=resp.content,
+                sample=sample,
+                is_mock=getattr(resp, "is_mock", True),
+                model_quality=model_meta.quality_score,
+            )
+            return latency_ms, cost, bool(is_corr)
+
+    @staticmethod
+    def _build_candidate_evaluation(
+        *,
+        name: str,
+        target_type: str,
+        total_samples: int,
+        outcomes: List[Tuple[float, float, bool]],
+        model_breakdown: Dict[str, int],) -> CandidateEvaluation:
+        latencies = [lat for lat, _, _ in outcomes]
+        costs = [cost for _, cost, _ in outcomes]
+        correct_count = sum(1 for _, _, corr in outcomes if corr)
+
+        acc_pct = (correct_count / total_samples) * 100.0 if total_samples > 0 else 0.0
+        avg_lat = sum(latencies) / len(latencies) if latencies else 0.0
+        sorted_lat = sorted(latencies)
+        p95_idx = int(0.95 * len(sorted_lat))
+        p95_lat = sorted_lat[min(p95_idx, len(sorted_lat) - 1)] if sorted_lat else 0.0
+        total_c = sum(costs)
+        cost_per_1k = (total_c / total_samples) * 1000.0 if total_samples > 0 else 0.0
+
+        return CandidateEvaluation(
+            name=name,
+            target_type=target_type,
+            total_samples=total_samples,
+            correct_samples=correct_count,
+            accuracy_percent=round(acc_pct, 1),
+            avg_latency_ms=round(avg_lat, 1),
+            p95_latency_ms=round(p95_lat, 1),
+            avg_cost_per_1k_usd=round(cost_per_1k, 4),
+            total_cost_usd=round(total_c, 6),
+            model_breakdown=model_breakdown,
+        )
+    
     async def run_benchmark(
         self,
         dataset_name: str = "gsm8k",
@@ -515,6 +584,7 @@ class BenchmarkRunner:
         policies_to_test: Optional[List[str]] = None,
         models_to_test: Optional[List[str]] = None,
         baseline_model: str = "gpt-6.2-astra",
+        max_concurrency: int = 5,
     ) -> ParetoBenchmarkReport:
         """
         Runs candidate policies and baseline models against the dataset,
@@ -537,7 +607,17 @@ class BenchmarkRunner:
             all_db_models = res_m.scalars().all()
             all_models = [db_model_to_meta(m) for m in all_db_models]
             model_dict = {m.id: m for m in all_models}
-
+            # Added guard for empty all_models
+            if not all_models:
+                return ParetoBenchmarkReport(
+                    dataset_name=ds_label,
+                    sample_count=len(samples),
+                    baseline_model=baseline_model,
+                    candidates=[],
+                    pareto_frontier=[],
+                    generated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    ascii_graph="",
+                )
             # Fetch policy weights
             res_p = await db.execute(select(RoutingPolicyRecord))
             db_policies = {p.id: p for p in res_p.scalars().all()}
@@ -551,8 +631,8 @@ class BenchmarkRunner:
             # Ensure unique and exists in model registry
             models_to_test = [m for m in dict.fromkeys(models_to_test) if m in model_dict]
 
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
         candidate_evals: List[CandidateEvaluation] = []
-
         # -------------------------------------------------------------
         # 1. Evaluate Static Baseline Models
         # -------------------------------------------------------------
@@ -561,59 +641,29 @@ class BenchmarkRunner:
             if not meta:
                 continue
 
-            latencies: List[float] = []
-            costs: List[float] = []
-            correct_count = 0
+            outcomes = await asyncio.gather(
+                *(
+                    self._evaluate_sample_with_semaphore(
+                        semaphore,
+                        sample=sample,
+                        model_id=m_id,
+                        provider_id=meta.provider,
+                        model_meta=meta,
+                        all_models=all_models,
+                    )
+                    for sample in samples
+                ) 
+            )
 
-            for sample in samples:
-                prompt = sample["prompt"]
-                task_type = sample.get("task_type", "GENERAL_QA")
-                
-                resp, _, _, _ = await execute_with_fallback(
-                    prompt=prompt,
-                    selected_model_id=m_id,
-                    selected_provider_id=meta.provider,
-                    all_models=all_models,
+            candidate_evals.append(
+                self._build_candidate_evaluation(
+                    name=f"model:{m_id}",
+                    target_type="static_model",
+                    total_samples=len(samples),
+                    outcomes=outcomes,
+                    model_breakdown={m_id: len(samples)},
                 )
-
-                latencies.append(resp.provider_latency_ms)
-                # Calculate cost
-                in_cost = (resp.input_tokens / 1000.0) * (meta.cost_per_input_token * 1000.0)
-                out_cost = (resp.output_tokens / 1000.0) * (meta.cost_per_output_token * 1000.0)
-                cost = in_cost + out_cost
-                costs.append(cost)
-
-                is_corr, _ = evaluate_response_correctness(
-                    task_type=task_type,
-                    response_text=resp.content,
-                    sample=sample,
-                    is_mock=getattr(resp, "is_mock", True),
-                    model_quality=meta.quality_score,
-                )
-                if is_corr:
-                    correct_count += 1
-
-            total_s = len(samples)
-            acc_pct = (correct_count / total_s) * 100.0 if total_s > 0 else 0.0
-            avg_lat = sum(latencies) / len(latencies) if latencies else 0.0
-            sorted_lat = sorted(latencies)
-            p95_idx = int(0.95 * len(sorted_lat))
-            p95_lat = sorted_lat[min(p95_idx, len(sorted_lat) - 1)] if sorted_lat else 0.0
-            total_c = sum(costs)
-            cost_per_1k = (total_c / total_s) * 1000.0 if total_s > 0 else 0.0
-
-            candidate_evals.append(CandidateEvaluation(
-                name=f"model:{m_id}",
-                target_type="static_model",
-                total_samples=total_s,
-                correct_samples=correct_count,
-                accuracy_percent=round(acc_pct, 1),
-                avg_latency_ms=round(avg_lat, 1),
-                p95_latency_ms=round(p95_lat, 1),
-                avg_cost_per_1k_usd=round(cost_per_1k, 4),
-                total_cost_usd=round(total_c, 6),
-                model_breakdown={m_id: total_s},
-            ))
+            )
 
         # -------------------------------------------------------------
         # 2. Evaluate Dynamic Router Policies
@@ -628,15 +678,10 @@ class BenchmarkRunner:
                 "reliability_weight": pol_rec.reliability_weight if pol_rec else 0.05,
             }
 
-            latencies = []
-            costs = []
-            correct_count = 0
             model_counts: Dict[str, int] = {}
-
+            scheduled = []
             for sample in samples:
                 prompt = sample["prompt"]
-                task_type = sample.get("task_type", "GENERAL_QA")
-
                 t0 = time.perf_counter()
                 analysis = analyze_request_heuristics(prompt)
                 decision = route_request(
@@ -649,52 +694,33 @@ class BenchmarkRunner:
 
                 sel_m = decision.selected_model
                 model_counts[sel_m] = model_counts.get(sel_m, 0) + 1
-                meta = model_dict.get(sel_m, all_models[0])
-
-                resp, _, _, _ = await execute_with_fallback(
-                    prompt=prompt,
-                    selected_model_id=sel_m,
-                    selected_provider_id=decision.provider,
-                    all_models=all_models,
+                meta = model_dict.get(sel_m) or model_dict.get(baseline_model) or all_models[0]
+                scheduled.append((sample, sel_m, decision.provider, meta, routing_ms))
+                
+            outcomes = await asyncio.gather(
+                *(
+                    self._evaluate_sample_with_semaphore(
+                        semaphore,
+                        sample=sample,
+                        model_id=sel_m,
+                        provider_id=provider_id,
+                        model_meta=meta,
+                        all_models=all_models,
+                        routing_ms=routing_ms,
+                    )
+                    for sample, sel_m, provider_id, meta, routing_ms in scheduled
                 )
+            )
 
-                latencies.append(resp.provider_latency_ms + routing_ms)
-                in_cost = (resp.input_tokens / 1000.0) * (meta.cost_per_input_token * 1000.0)
-                out_cost = (resp.output_tokens / 1000.0) * (meta.cost_per_output_token * 1000.0)
-                cost = in_cost + out_cost
-                costs.append(cost)
-
-                is_corr, _ = evaluate_response_correctness(
-                    task_type=task_type,
-                    response_text=resp.content,
-                    sample=sample,
-                    is_mock=getattr(resp, "is_mock", True),
-                    model_quality=meta.quality_score,
+            candidate_evals.append(
+                self._build_candidate_evaluation(
+                    name=f"router:{pol_id}",
+                    target_type="policy",
+                    total_samples=len(samples),
+                    outcomes=outcomes,
+                    model_breakdown=model_counts,
                 )
-                if is_corr:
-                    correct_count += 1
-
-            total_s = len(samples)
-            acc_pct = (correct_count / total_s) * 100.0 if total_s > 0 else 0.0
-            avg_lat = sum(latencies) / len(latencies) if latencies else 0.0
-            sorted_lat = sorted(latencies)
-            p95_idx = int(0.95 * len(sorted_lat))
-            p95_lat = sorted_lat[min(p95_idx, len(sorted_lat) - 1)] if sorted_lat else 0.0
-            total_c = sum(costs)
-            cost_per_1k = (total_c / total_s) * 1000.0 if total_s > 0 else 0.0
-
-            candidate_evals.append(CandidateEvaluation(
-                name=f"router:{pol_id}",
-                target_type="policy",
-                total_samples=total_s,
-                correct_samples=correct_count,
-                accuracy_percent=round(acc_pct, 1),
-                avg_latency_ms=round(avg_lat, 1),
-                p95_latency_ms=round(p95_lat, 1),
-                avg_cost_per_1k_usd=round(cost_per_1k, 4),
-                total_cost_usd=round(total_c, 6),
-                model_breakdown=model_counts,
-            ))
+            )
 
         # -------------------------------------------------------------
         # 3. Compute Relative Baseline Comparison
