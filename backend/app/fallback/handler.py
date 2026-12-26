@@ -1,3 +1,4 @@
+import re
 import time
 import asyncio
 from typing import List, Optional, Tuple, Dict, Any
@@ -24,6 +25,27 @@ def is_retryable(error_str: Optional[str]) -> bool:
         return False
     low = error_str.lower()
     return any(keyword in low for keyword in RETRYABLE_ERRORS)
+
+
+_CLIENT_STATUS_RE = re.compile(r"\b(400|401|403|404|405|409|413|422)\b")
+_CLIENT_ERROR_KEYWORDS = (
+    "bad request",
+    "invalid request",
+    "invalid_request",
+    "context length",
+    "context window",
+    "unprocessable entity",
+)
+
+
+def is_client_error(error_str: Optional[str]) -> bool:
+    """Return True for client-side 4xx errors that should not trip a provider circuit breaker."""
+    if not error_str:
+        return False
+    low = error_str.lower()
+    if _CLIENT_STATUS_RE.search(low):
+        return True
+    return any(keyword in low for keyword in _CLIENT_ERROR_KEYWORDS)
 
 
 async def execute_with_fallback(
@@ -72,7 +94,8 @@ async def execute_with_fallback(
 
             if not is_retryable(resp.error) or attempt == max_retries:
                 fallback_reason = resp.error or "Unknown primary model execution error."
-                circuit_breaker.record_failure(current_provider_id)
+                if not is_client_error(resp.error):
+                    circuit_breaker.record_failure(current_provider_id)
                 break
 
             await asyncio.sleep(0.5 * (attempt + 1))
