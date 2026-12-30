@@ -29,6 +29,7 @@ def is_retryable(error_str: Optional[str]) -> bool:
     return any(keyword in low for keyword in RETRYABLE_ERRORS)
 
 
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _CLIENT_STATUS_RE = re.compile(r"\b(400|401|403|404|405|409|413|422)\b")
 _CLIENT_ERROR_KEYWORDS = (
     "bad request",
@@ -44,7 +45,7 @@ def is_client_error(error_str: Optional[str]) -> bool:
     """Return True for client-side 4xx errors that should not trip a provider circuit breaker."""
     if not error_str:
         return False
-    low = error_str.lower()
+    low = _URL_RE.sub("", error_str).lower()
     if _CLIENT_STATUS_RE.search(low):
         return True
     return any(keyword in low for keyword in _CLIENT_ERROR_KEYWORDS)
@@ -140,6 +141,8 @@ async def execute_with_fallback(
                 fallback_reason = resp.error or "Unknown primary model execution error."
                 if not is_client_error(resp.error):
                     circuit_breaker.record_failure(current_provider_id)
+                else:
+                    circuit_breaker.release_half_open(current_provider_id)
                 break
 
             await asyncio.sleep(0.5 * (attempt + 1))
@@ -188,6 +191,8 @@ async def execute_with_fallback(
                 )
             if not is_client_error(fb_resp.error):
                 circuit_breaker.record_failure(fb_provider_id)
+            else:
+                circuit_breaker.release_half_open(fb_provider_id)
 
     # Step 3: Emergency Hard Mock fallback
     emergency_mock = provider_registry.get_provider("mock")

@@ -11,12 +11,16 @@ class _FakeCircuitBreaker:
         self.unavailable = set(unavailable or [])
         self.successes = []
         self.failures = []
+        self.released = []
 
     def is_available(self, provider_id: str) -> bool:
         return provider_id not in self.unavailable
 
     def record_success(self, provider_id: str) -> None:
         self.successes.append(provider_id)
+
+    def release_half_open(self, provider_id: str) -> None:
+        self.released.append(provider_id)
 
     def record_failure(self, provider_id: str) -> None:
         self.failures.append(provider_id)
@@ -288,6 +292,9 @@ async def test_missing_mock_provider_returns_structured_error(monkeypatch):
         ("429 Too Many Requests", False),
         ("503 Service Unavailable", False),
         ("timeout", False),
+        ("Connection error to http://localhost:11434", False),
+        ("Connection error to http://localhost:400", False),
+        ("Connection error to http://localhost:11434/invalid_request", False),
         (None, False),
         ("", False),
     ],
@@ -326,5 +333,6 @@ async def test_client_4xx_errors_do_not_record_circuit_breaker_failure(monkeypat
     )
 
     assert cb.failures == []
+    assert cb.released == ["openai", "anthropic"]
     assert resp.content == "recovered"
     assert fallback_used is True

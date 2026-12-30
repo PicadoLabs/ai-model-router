@@ -52,6 +52,11 @@ class CircuitBreakerManager:
         if provider_id in self.half_open_pending:
             self.half_open_pending[provider_id] = False
 
+    def release_half_open(self, provider_id: str):
+        """Release a half-open probe reservation without changing failure counts."""
+        if provider_id in self.half_open_pending:
+            self.half_open_pending[provider_id] = False
+
     def record_failure(self, provider_id: str):
         if provider_id == "mock":
             return
