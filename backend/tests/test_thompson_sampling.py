@@ -187,3 +187,20 @@ async def test_lifespan_hydrates_global_thompson_bandit():
         assert thompson_bandit._cache[(task, model)]["pos"] == 2
         assert thompson_bandit._cache[(task, model)]["total"] == 2
 
+
+def test_sync_cache_entry_rejects_stale_lower_total():
+    bandit = ThompsonSamplingBandit()
+    key = ("CODING", "mock-fast")
+
+    bandit._sync_cache_entry(key, alpha=13.0, beta_val=2.0, pos=5, neg=0, total=5)
+    # Stale snapshot with lower total must not overwrite newer cached posterior
+    bandit._sync_cache_entry(key, alpha=11.0, beta_val=2.0, pos=3, neg=0, total=3)
+    assert bandit._cache[key]["total"] == 5
+    assert bandit._cache[key]["alpha"] == 13.0
+
+    # Equal or higher total is accepted
+    bandit._sync_cache_entry(key, alpha=14.0, beta_val=2.0, pos=6, neg=0, total=6)
+    assert bandit._cache[key]["total"] == 6
+    assert bandit._cache[key]["alpha"] == 14.0
+
+

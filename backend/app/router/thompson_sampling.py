@@ -39,6 +39,10 @@ class ThompsonSamplingBandit:
             "total": int(total),
         }
         if key in self._cache:
+            # Reject stale snapshots with a lower sample count so overlapping
+            # concurrent feedback requests never regress the in-memory posterior.
+            if int(total) < int(self._cache[key].get("total", 0)):
+                return self._cache[key]
             self._cache[key].update(values)
         else:
             self._cache[key] = values
@@ -175,7 +179,13 @@ class ThompsonSamplingBandit:
             await db.commit()
 
         # 2. Refresh in-memory cache from authoritative DB state
-        res = await db.execute(select(ModelRewardPosteriorRecord).filter_by(id=record_id))
+        # Use populate_existing so SQLAlchemy overwrites any identity-map cached
+        # attributes with the latest committed row values (e.g. concurrent increments).
+        res = await db.execute(
+            select(ModelRewardPosteriorRecord)
+            .filter_by(id=record_id)
+            .execution_options(populate_existing=True)
+        )
         persisted = res.scalar_one_or_none()
         if persisted:
             self._sync_cache_entry(

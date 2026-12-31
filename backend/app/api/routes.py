@@ -924,26 +924,29 @@ async def submit_feedback(req: FeedbackSubmitRequest, db: AsyncSession = Depends
     if not request_rec:
         raise HTTPException(status_code=404, detail="Request ID not found")
 
+    feedback_id = f"fb_{uuid.uuid4().hex[:10]}"
+    feedback_rating = 1 if req.rating > 0 else -1
     feedback = FeedbackRecord(
-        id=f"fb_{uuid.uuid4().hex[:10]}",
+        id=feedback_id,
         request_id=req.request_id,
         model_id=request_rec.selected_model,
         task_type=request_rec.task_type,
-        rating=1 if req.rating > 0 else -1,
+        rating=feedback_rating,
         comment=req.comment,
     )
     db.add(feedback)
     await db.commit()
 
-    # Update Thompson Sampling Bayesian posterior
+    # Update Thompson Sampling Bayesian posterior (capture feedback_id prior to
+    # record_feedback in case an insert-conflict rollback expires ORM instances)
     await thompson_bandit.record_feedback(
         task_type=request_rec.task_type,
         model_id=request_rec.selected_model,
-        rating=feedback.rating,
+        rating=feedback_rating,
         db=db,
     )
 
-    return {"status": "success", "feedback_id": feedback.id}
+    return {"status": "success", "feedback_id": feedback_id}
 
 
 @router.get("/api/rl/stats")
