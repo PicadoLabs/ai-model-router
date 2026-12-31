@@ -186,3 +186,76 @@ async def test_admin_workspace_key_has_full_management_access(enforce_auth):
         rule_payload["priority"] = 20
         assert (await client.put(f"/api/rules/{rule_id}", json=rule_payload, headers=headers)).status_code == 200
         assert (await client.delete(f"/api/rules/{rule_id}", headers=headers)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_non_admin_cannot_override_or_disable_key_rate_limits(enforce_auth):
+    ws_id = f"ws_rl_{uuid.uuid4().hex[:6]}"
+    _key_id, tenant_key = await _seed_workspace_and_key(ws_id, "Tenant Key")
+    headers = {"X-API-Key": tenant_key}
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Negative / zero rate limits are rejected by schema validation (422)
+        res_neg = await client.post(
+            "/api/keys",
+            json={"name": "neg-rpm", "rate_limit_rpm": -1},
+            headers=headers,
+        )
+        assert res_neg.status_code == 422
+
+        res_zero = await client.post(
+            "/api/keys",
+            json={"name": "zero-rpm", "rate_limit_rpm": 0},
+            headers=headers,
+        )
+        assert res_zero.status_code == 422
+
+        # Non-admin caller cannot override per-key RPM/TPM above (or independent of) workspace cap
+        res_override = await client.post(
+            "/api/keys",
+            json={"name": "high-rpm", "rate_limit_rpm": 999999},
+            headers=headers,
+        )
+        assert res_override.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_seeded_dev_key_is_disabled_when_auth_required():
+    # First simulate dev startup seeding key_dev_default
+    orig_auth = settings.AUTH_REQUIRED
+    orig_env = settings.APP_ENV
+    dev_raw_key = "mr_live_dev_master_key_12345"
+    try:
+        settings.APP_ENV = "development"
+        settings.AUTH_REQUIRED = False
+        await init_db()
+
+        # Now switch to AUTH_REQUIRED=True and re-run init_db()
+        settings.AUTH_REQUIRED = True
+        await init_db()
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            res = await client.get("/api/keys", headers={"X-API-Key": dev_raw_key})
+            assert res.status_code == 401
+    finally:
+        settings.AUTH_REQUIRED = orig_auth
+        settings.APP_ENV = orig_env
+
+
+def test_cli_create_admin_key_bootstraps_first_admin(enforce_auth):
+    import json
+    from typer.testing import CliRunner
+    from app.cli.main import app as cli_app
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_app,
+        ["create-admin-key", "--name", "Bootstrap CLI Admin", "--workspace", "default", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["workspace_id"] == "default"
+    assert data["key"].startswith("mr_live_")
+

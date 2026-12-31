@@ -5,6 +5,7 @@ import { RoutingRule } from '../types';
 
 export const Rules: React.FC = () => {
   const [rules, setRules] = useState<RoutingRule[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
 
   const [newRule, setNewRule] = useState<Partial<RoutingRule>>({
@@ -23,8 +24,10 @@ export const Rules: React.FC = () => {
     try {
       const data = await fetchApi<RoutingRule[]>('/api/rules');
       setRules(data);
-    } catch (err) {
+      setLoadError(null);
+    } catch (err: any) {
       console.error(err);
+      setLoadError(err?.message || 'Failed to load routing rules.');
     }
   };
 
@@ -94,7 +97,11 @@ export const Rules: React.FC = () => {
 
       {/* Rules Visual Blocks List */}
       <div className="space-y-4 font-mono text-xs">
-        {rules.length === 0 ? (
+        {loadError ? (
+          <div className="p-6 rounded-xl border border-red-500/40 bg-red-500/10 text-center text-red-300">
+            {loadError} Configure an administrator API key in Settings if authentication is enabled.
+          </div>
+        ) : rules.length === 0 ? (
           <div className="p-8 rounded-xl border border-border-subtle bg-bg-card text-center text-text-muted">
             No custom routing rules configured. System is running under default policy scoring.
           </div>

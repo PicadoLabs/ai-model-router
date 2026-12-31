@@ -144,8 +144,8 @@ class WorkspaceUpdateRequest(BaseModel):
 class ApiKeyCreateRequest(BaseModel):
     name: str
     workspace_id: Optional[str] = None
-    rate_limit_rpm: Optional[int] = None
-    rate_limit_tpm: Optional[int] = None
+    rate_limit_rpm: Optional[int] = Field(None, gt=0)
+    rate_limit_tpm: Optional[int] = Field(None, gt=0)
 
 
 # Helper to convert DB model record to Pydantic ModelMetadata
@@ -1228,6 +1228,14 @@ async def create_api_key(
 ):
     target_workspace_id = req.workspace_id or auth.workspace_id
     require_workspace_access(auth, target_workspace_id)
+
+    if not is_admin_context(auth) and (
+        req.rate_limit_rpm is not None or req.rate_limit_tpm is not None
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only administrators can configure custom per-key rate limits.",
+        )
 
     # Verify workspace exists
     ws_res = await db.execute(select(WorkspaceRecord).filter_by(id=target_workspace_id))

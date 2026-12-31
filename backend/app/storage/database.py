@@ -493,24 +493,31 @@ async def init_db():
 
         # Seed the known demo key only in unauthenticated local development.
         # Never materialize a predictable master credential in production or
-        # any deployment that explicitly enables authentication.
+        # any deployment that explicitly enables authentication; if a previously
+        # seeded dev key exists when auth is enabled or outside development,
+        # deactivate it so the public key cannot grant administrator access.
         res_k = await session.execute(select(ApiKeyRecord))
         keys = res_k.scalars().all()
-        if not keys and settings.APP_ENV == "development" and not settings.AUTH_REQUIRED:
-            import hashlib
-            dev_key = "mr_live_dev_master_key_12345"
-            dev_hash = hashlib.sha256(dev_key.encode("utf-8")).hexdigest()
-            session.add(
-                ApiKeyRecord(
-                    id="key_dev_default",
-                    key_hash=dev_hash,
-                    key_prefix="mr_live_dev_...",
-                    name="Default Development Key",
-                    workspace_id="default",
-                    rate_limit_rpm=settings.DEFAULT_RATE_LIMIT_RPM,
-                    rate_limit_tpm=settings.DEFAULT_RATE_LIMIT_TPM,
-                    is_active=True,
+        if settings.APP_ENV == "development" and not settings.AUTH_REQUIRED:
+            if not keys:
+                import hashlib
+                dev_key = "mr_live_dev_master_key_12345"
+                dev_hash = hashlib.sha256(dev_key.encode("utf-8")).hexdigest()
+                session.add(
+                    ApiKeyRecord(
+                        id="key_dev_default",
+                        key_hash=dev_hash,
+                        key_prefix="mr_live_dev_...",
+                        name="Default Development Key",
+                        workspace_id="default",
+                        rate_limit_rpm=settings.DEFAULT_RATE_LIMIT_RPM,
+                        rate_limit_tpm=settings.DEFAULT_RATE_LIMIT_TPM,
+                        is_active=True,
+                    )
                 )
-            )
+        else:
+            for existing_key in keys:
+                if existing_key.id == "key_dev_default" and existing_key.is_active:
+                    existing_key.is_active = False
 
         await session.commit()

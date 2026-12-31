@@ -16,7 +16,7 @@ import {
   Activity,
   Lock
 } from 'lucide-react';
-import { fetchApi, getApiUrl } from '../lib/api';
+import { fetchApi, getApiUrl, getStoredApiKey, setStoredApiKey } from '../lib/api';
 import { useTheme } from '../ThemeContext';
 import { Workspace, ApiKeyItem } from '../types';
 
@@ -38,6 +38,16 @@ export const SettingsPage: React.FC = () => {
   const [createdKeyData, setCreatedKeyData] = useState<{ key: string; name: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [dashboardApiKey, setDashboardApiKey] = useState<string>(() => getStoredApiKey());
+  const [dashboardKeySaved, setDashboardKeySaved] = useState(false);
+
+  const handleSaveDashboardKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    setStoredApiKey(dashboardApiKey);
+    setDashboardKeySaved(true);
+    setTimeout(() => setDashboardKeySaved(false), 2000);
+    loadData();
+  };
 
   const loadData = async () => {
     try {
@@ -116,6 +126,37 @@ export const SettingsPage: React.FC = () => {
           {theme === 'dark' ? 'LIGHT THEME' : 'DARK THEME'}
         </button>
       </div>
+
+      {/* Dashboard Admin Credential (used when AUTH_REQUIRED=True) */}
+      <form
+        onSubmit={handleSaveDashboardKey}
+        className="rounded-2xl glass-panel p-5 space-y-3 border border-border-subtle shadow-lg"
+      >
+        <div className="flex items-center gap-2">
+          <Lock className="w-4 h-4 text-accent-primary" />
+          <h3 className="text-xs font-bold text-text-primary uppercase tracking-wider">
+            Dashboard API Key (Admin Credentials)
+          </h3>
+        </div>
+        <p className="text-xs text-text-muted">
+          When <code>AUTH_REQUIRED=true</code>, enter an administrator API key (provisioned via <code>modelrouter create-admin-key</code>) to authenticate dashboard management requests.
+        </p>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="password"
+            value={dashboardApiKey}
+            onChange={(e) => setDashboardApiKey(e.target.value)}
+            placeholder="mr_live_..."
+            className="flex-1 px-3 py-2 rounded-lg bg-bg-primary border border-border-subtle text-xs text-text-primary focus:outline-none focus:border-accent-primary"
+          />
+          <button
+            type="submit"
+            className="px-4 py-2 rounded-lg bg-accent-primary text-bg-primary font-bold text-xs hover:brightness-110 transition-all cursor-pointer"
+          >
+            {dashboardKeySaved ? 'SAVED' : 'SAVE KEY'}
+          </button>
+        </div>
+      </form>
 
       {/* 1. API Keys & Workspace Management */}
       <div className="rounded-2xl glass-panel p-6 space-y-5 border border-border-subtle shadow-lg">

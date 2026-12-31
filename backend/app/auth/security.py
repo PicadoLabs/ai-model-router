@@ -91,6 +91,15 @@ async def get_auth_context(
                 headers={"WWW-Authenticate": "ApiKey"},
             )
 
+        if api_key.id == "key_dev_default" and (
+            settings.AUTH_REQUIRED or settings.APP_ENV != "development"
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Default development key is disabled when authentication is enforced or outside development.",
+                headers={"WWW-Authenticate": "ApiKey"},
+            )
+
         if api_key.expires_at and api_key.expires_at < now_utc:
             raise HTTPException(
                 status_code=401,
