@@ -1,7 +1,7 @@
 import time
 import httpx
 from typing import AsyncGenerator, Dict, Any, Optional
-from app.providers.base import ModelProvider
+from app.providers.base import ModelProvider, StreamEvent
 from app.models.schemas import ProviderResponse
 from app.config.settings import get_settings
 
@@ -106,12 +106,14 @@ class GroqProvider(ModelProvider):
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model_id,
             "messages": messages,
             "temperature": temperature,
             "stream": True,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         try:
             async with httpx.AsyncClient(timeout=settings.PROVIDER_TIMEOUT_SECONDS) as client:
@@ -128,6 +130,56 @@ class GroqProvider(ModelProvider):
                                 yield delta
         except Exception as exc:
             yield f"\n[Groq Streaming Error: {str(exc)}]"
+
+    async def stream_events(
+        self,
+        prompt: str,
+        model_id: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        if not self.api_key:
+            yield StreamEvent(error="GROQ_API_KEY not configured in environment.")
+            return
+
+        endpoint = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+
+        payload: Dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        finish_reason: Optional[str] = None
+        try:
+            async with httpx.AsyncClient(timeout=settings.PROVIDER_TIMEOUT_SECONDS) as client:
+                async with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if line.startswith("data: ") and not line.endswith("[DONE]"):
+                            import json
+                            data = json.loads(line[6:])
+                            choices = data.get("choices") or []
+                            if not choices:
+                                continue
+                            choice = choices[0]
+                            delta = choice.get("delta", {}).get("content", "")
+                            if delta:
+                                yield StreamEvent(delta=delta)
+                            if choice.get("finish_reason"):
+                                finish_reason = choice["finish_reason"]
+            yield StreamEvent(finish_reason=finish_reason or "stop")
+        except Exception as exc:
+            yield StreamEvent(error=f"Groq streaming error: {str(exc)}")
 
     async def check_health(self) -> Dict[str, Any]:
         if not self.api_key:

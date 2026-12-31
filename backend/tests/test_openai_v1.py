@@ -1,9 +1,14 @@
+import asyncio
 import json
 import pytest
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select
 
 from main import app
+from app.api.openai_routes import _background_tasks, normalize_openai_finish_reason
+from app.fallback.circuit_breaker import circuit_breaker
+from app.providers.base import StreamEvent
+from app.providers.registry import provider_registry
 from app.storage.database import init_db, AsyncSessionLocal
 from app.storage.models import RequestRecord, RoutingDecisionRecord, ResponseRecord
 from app.config.settings import get_settings
@@ -170,6 +175,9 @@ async def test_v1_chat_completions_streaming_sse_format():
             )
             assert len(assembled) > 0
 
+    if _background_tasks:
+        await asyncio.gather(*list(_background_tasks))
+
     async with AsyncSessionLocal() as session:
         req_rec = (
             await session.execute(select(RequestRecord).filter_by(request_id=req_id))
@@ -240,3 +248,141 @@ async def test_official_openai_sdk_compatibility():
             if chunk.choices and chunk.choices[0].delta.content:
                 streamed_parts.append(chunk.choices[0].delta.content)
         assert "".join(streamed_parts)
+
+
+def test_normalize_openai_finish_reason():
+    assert normalize_openai_finish_reason("end_turn") == "stop"
+    assert normalize_openai_finish_reason("STOP") == "stop"
+    assert normalize_openai_finish_reason("max_tokens") == "length"
+    assert normalize_openai_finish_reason("MAX_TOKENS") == "length"
+    assert normalize_openai_finish_reason("SAFETY") == "content_filter"
+    assert normalize_openai_finish_reason("tool_use") == "tool_calls"
+    assert normalize_openai_finish_reason(None) == "stop"
+
+
+@pytest.mark.asyncio
+async def test_v1_forwards_max_completion_tokens_non_streaming_and_streaming(monkeypatch):
+    mock_provider = provider_registry.get_provider("mock")
+    captured_generate = []
+    captured_stream = []
+
+    orig_generate = mock_provider.generate
+    orig_stream_events = mock_provider.stream_events
+
+    async def spy_generate(*args, **kwargs):
+        captured_generate.append(kwargs.get("max_tokens"))
+        return await orig_generate(*args, **kwargs)
+
+    async def spy_stream_events(*args, **kwargs):
+        captured_stream.append(kwargs.get("max_tokens"))
+        yield StreamEvent(delta="truncated output")
+        yield StreamEvent(finish_reason="MAX_TOKENS")
+
+    monkeypatch.setattr(mock_provider, "generate", spy_generate)
+    monkeypatch.setattr(mock_provider, "stream_events", spy_stream_events)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [{"role": "user", "content": "Limit my tokens"}],
+                "max_completion_tokens": 42,
+            },
+        )
+        assert res.status_code == 200
+        assert captured_generate == [42]
+
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [{"role": "user", "content": "Limit my stream"}],
+                "max_completion_tokens": 17,
+                "stream": True,
+            },
+        ) as sres:
+            assert sres.status_code == 200
+            chunks = []
+            async for line in sres.aiter_lines():
+                if line.startswith("data: ") and not line.endswith("[DONE]"):
+                    chunks.append(json.loads(line[6:]))
+            assert captured_stream == [17]
+            assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+
+    if _background_tasks:
+        await asyncio.gather(*list(_background_tasks))
+    monkeypatch.setattr(mock_provider, "stream_events", orig_stream_events)
+
+
+@pytest.mark.asyncio
+async def test_v1_streaming_provider_error_not_emitted_as_assistant_content(monkeypatch):
+    mock_provider = provider_registry.get_provider("mock")
+
+    async def failing_stream_events(*args, **kwargs):
+        yield StreamEvent(error="Upstream provider unavailable")
+
+    monkeypatch.setattr(mock_provider, "stream_events", failing_stream_events)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [{"role": "user", "content": "Trigger error"}],
+                "stream": True,
+            },
+        ) as sres:
+            assert sres.status_code == 200
+            req_id = sres.headers["X-Model-Router-Request-Id"]
+            payloads = []
+            async for line in sres.aiter_lines():
+                if line.startswith("data: ") and not line.endswith("[DONE]"):
+                    payloads.append(json.loads(line[6:]))
+
+            assert any("error" in p for p in payloads)
+            assert not any("choices" in p for p in payloads)
+
+    if _background_tasks:
+        await asyncio.gather(*list(_background_tasks))
+
+    async with AsyncSessionLocal() as session:
+        req_rec = (
+            await session.execute(select(RequestRecord).filter_by(request_id=req_id))
+        ).scalar_one_or_none()
+        assert req_rec is not None
+        assert req_rec.status == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_v1_streaming_completes_half_open_circuit_breaker_probe():
+    # Put mock provider into OPEN state with expired cooldown so next call is a half-open probe
+    circuit_breaker.failures["mock"] = circuit_breaker.failure_threshold
+    circuit_breaker.last_failure_time["mock"] = 0.0
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [{"role": "user", "content": "Half-open recovery probe"}],
+                "stream": True,
+            },
+        ) as sres:
+            assert sres.status_code == 200
+            async for _ in sres.aiter_lines():
+                pass
+
+    if _background_tasks:
+        await asyncio.gather(*list(_background_tasks))
+
+    # Breaker must have recorded success and released the half-open reservation
+    assert circuit_breaker.is_available("mock") is True
+    assert "mock" not in circuit_breaker.half_open_pending
+

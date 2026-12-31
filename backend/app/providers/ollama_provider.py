@@ -1,7 +1,7 @@
 ﻿import time
 import httpx
 from typing import AsyncGenerator, Dict, Any, Optional
-from app.providers.base import ModelProvider
+from app.providers.base import ModelProvider, StreamEvent
 from app.models.schemas import ProviderResponse
 from app.config.settings import get_settings
 
@@ -97,11 +97,15 @@ class OllamaProvider(ModelProvider):
     ) -> AsyncGenerator[str, None]:
         real_model = self._strip_model_prefix(model_id)
         endpoint = f"{self.base_url.rstrip('/')}/api/generate"
+        options: Dict[str, Any] = {"temperature": temperature}
+        if max_tokens is not None:
+            options["num_predict"] = max_tokens
+
         payload = {
             "model": real_model,
             "prompt": prompt,
             "stream": True,
-            "options": {"temperature": temperature},
+            "options": options,
         }
         if system_prompt:
             payload["system"] = system_prompt
@@ -118,6 +122,47 @@ class OllamaProvider(ModelProvider):
                                 yield chunk
         except Exception as exc:
             yield f"\n[Ollama Streaming Error: {str(exc)}]"
+
+    async def stream_events(
+        self,
+        prompt: str,
+        model_id: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        real_model = self._strip_model_prefix(model_id)
+        endpoint = f"{self.base_url.rstrip('/')}/api/generate"
+        options: Dict[str, Any] = {"temperature": temperature}
+        if max_tokens is not None:
+            options["num_predict"] = max_tokens
+
+        payload: Dict[str, Any] = {
+            "model": real_model,
+            "prompt": prompt,
+            "stream": True,
+            "options": options,
+        }
+        if system_prompt:
+            payload["system"] = system_prompt
+
+        finish_reason: Optional[str] = None
+        try:
+            async with httpx.AsyncClient(timeout=settings.PROVIDER_TIMEOUT_SECONDS) as client:
+                async with client.stream("POST", endpoint, json=payload) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if line:
+                            import json
+                            data = json.loads(line)
+                            chunk = data.get("response", "")
+                            if chunk:
+                                yield StreamEvent(delta=chunk)
+                            if data.get("done"):
+                                finish_reason = data.get("done_reason") or "stop"
+            yield StreamEvent(finish_reason=finish_reason or "stop")
+        except Exception as exc:
+            yield StreamEvent(error=f"Ollama streaming error: {str(exc)}")
 
     async def check_health(self) -> Dict[str, Any]:
         try:

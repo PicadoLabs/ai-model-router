@@ -1,8 +1,18 @@
 ﻿import abc
 import time
 import asyncio
+from dataclasses import dataclass
 from typing import AsyncGenerator, Dict, Any, Optional
 from app.models.schemas import ProviderResponse
+
+
+@dataclass
+class StreamEvent:
+    """Structured streaming event carrying text deltas, terminal finish reason, or explicit errors."""
+
+    delta: str = ""
+    finish_reason: Optional[str] = None
+    error: Optional[str] = None
 
 
 class ModelProvider(abc.ABC):
@@ -39,6 +49,29 @@ class ModelProvider(abc.ABC):
     ) -> AsyncGenerator[str, None]:
         """Stream generated response chunks."""
         pass
+
+    async def stream_events(
+        self,
+        prompt: str,
+        model_id: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        """
+        Stream structured events carrying deltas, terminal finish_reason, and explicit errors.
+        Default implementation wraps `stream()` for adapters without custom metadata extraction.
+        """
+        async for chunk in self.stream(
+            prompt=prompt,
+            model_id=model_id,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        ):
+            if chunk:
+                yield StreamEvent(delta=chunk)
+        yield StreamEvent(finish_reason="stop")
 
     @abc.abstractmethod
     async def check_health(self) -> Dict[str, Any]:
