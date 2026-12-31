@@ -51,7 +51,7 @@ async def test_v1_chat_completions_non_streaming_and_persistence():
                     {"role": "user", "content": "Explain binary search briefly."},
                 ],
                 "temperature": 0.3,
-                "top_p": 0.9,  # Extra OpenAI field should be accepted cleanly
+                "top_p": 1.0,  # No-op OpenAI option should be accepted cleanly
             },
         )
         assert res.status_code == 200
@@ -206,7 +206,7 @@ async def test_v1_routes_respect_auth_required():
 
 @pytest.mark.asyncio
 async def test_official_openai_sdk_compatibility():
-    openai = pytest.importorskip("openai")
+    import openai
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as http_client:
         # Provision a real API key so the OpenAI SDK's Authorization: Bearer header authenticates
@@ -385,6 +385,148 @@ async def test_v1_rejects_unsupported_generation_options():
         )
         assert res_fmt.status_code == 400
 
+        # Output-changing options that cannot be honored must be rejected with 400
+        for extra_payload in (
+            {"n": 2},
+            {"stop": ["END"]},
+            {"top_p": 0.5},
+            {"logprobs": True},
+            {"frequency_penalty": 0.5},
+            {"presence_penalty": 0.5},
+            {"logit_bias": {"123": 1}},
+            {"seed": 42},
+            {"modalities": ["text", "audio"]},
+            {"stream": False, "stream_options": {"include_usage": True}},
+        ):
+            res = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "mock-fast",
+                    "messages": [{"role": "user", "content": "Test option"}],
+                    **extra_payload,
+                },
+            )
+            assert res.status_code == 400, f"Expected 400 for {extra_payload}, got {res.status_code}"
+
+        # No-op values must still be accepted
+        res_noop = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [{"role": "user", "content": "No-op options"}],
+                "n": 1,
+                "top_p": 1.0,
+                "logprobs": False,
+                "frequency_penalty": 0,
+                "presence_penalty": 0,
+                "response_format": {"type": "text"},
+            },
+        )
+        assert res_noop.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_v1_rejects_unsupported_message_parts_and_roles():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Image content part must be rejected rather than silently dropped
+        res_img = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "What is in this image?"},
+                            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert res_img.status_code == 400
+
+        # Unsupported role ('tool') must be rejected
+        res_role = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [
+                    {"role": "tool", "content": "result"},
+                ],
+            },
+        )
+        assert res_role.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_v1_stream_options_include_usage_emits_usage_chunk():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [{"role": "user", "content": "Stream with usage"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        ) as sres:
+            assert sres.status_code == 200
+            chunks = []
+            async for line in sres.aiter_lines():
+                if line.startswith("data: ") and not line.endswith("[DONE]"):
+                    chunks.append(json.loads(line[6:]))
+            assert chunks[-1]["choices"] == []
+            usage = chunks[-1]["usage"]
+            assert usage["prompt_tokens"] >= 1
+            assert usage["completion_tokens"] >= 1
+            assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
+
+    if _background_tasks:
+        await asyncio.gather(*list(_background_tasks))
+
+
+@pytest.mark.asyncio
+async def test_stream_events_premature_eof_emits_error():
+    from unittest.mock import patch
+    import httpx
+    from app.providers.deepseek_provider import DeepSeekProvider
+    from app.providers.groq_provider import GroqProvider
+    from app.providers.together_provider import TogetherProvider
+    from app.providers.external_providers import OpenAIProvider
+    from app.providers.ollama_provider import OllamaProvider
+
+    # Premature EOF without finish_reason or [DONE] must emit an error event
+    truncated_sse = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+    for cls in (OpenAIProvider, GroqProvider, DeepSeekProvider, TogetherProvider):
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, text=truncated_sse))
+        with patch("httpx.AsyncClient", return_value=httpx.AsyncClient(transport=transport)):
+            p = cls(api_key="test-key")
+            events = [e async for e in p.stream_events(prompt="hi", model_id="m")]
+        assert events[0].delta == "partial"
+        assert events[-1].error is not None
+        assert events[-1].finish_reason is None
+
+    # Ollama premature EOF (no done:true) must emit error event
+    truncated_ollama = '{"response":"partial","done":false}\n'
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=truncated_ollama))
+    with patch("httpx.AsyncClient", return_value=httpx.AsyncClient(transport=transport)):
+        ollama = OllamaProvider()
+        events = [e async for e in ollama.stream_events(prompt="hi", model_id="llama3")]
+    assert events[0].delta == "partial"
+    assert events[-1].error is not None
+
+    # Ollama non-streaming generate must preserve done_reason="length"
+    length_ollama = '{"response":"cut off","done":true,"done_reason":"length"}'
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=length_ollama))
+    with patch("httpx.AsyncClient", return_value=httpx.AsyncClient(transport=transport)):
+        ollama = OllamaProvider()
+        resp = await ollama.generate(prompt="hi", model_id="llama3", max_tokens=5)
+    assert resp.finish_reason == "length"
+
 
 @pytest.mark.asyncio
 async def test_deepseek_and_together_stream_events_report_errors_explicitly():
@@ -453,6 +595,7 @@ async def test_v1_streaming_completes_half_open_circuit_breaker_probe():
             return {"status": "CONNECTED"}
 
     provider_registry.register_provider(probe_provider_id, FakeRecoveryProvider())
+    created_model = False
     async with AsyncSessionLocal() as session:
         existing = (
             await session.execute(select(ModelRecord).filter_by(id=probe_model_id))
@@ -469,6 +612,7 @@ async def test_v1_streaming_completes_half_open_circuit_breaker_probe():
                 )
             )
             await session.commit()
+            created_model = True
 
     # Put non-mock provider into OPEN state with expired cooldown so next call is a half-open probe
     circuit_breaker.failures[probe_provider_id] = circuit_breaker.failure_threshold
@@ -501,5 +645,10 @@ async def test_v1_streaming_completes_half_open_circuit_breaker_probe():
         assert circuit_breaker.is_available(probe_provider_id) is True
     finally:
         provider_registry._providers.pop(probe_provider_id, None)
+        if created_model:
+            from sqlalchemy import delete
+            async with AsyncSessionLocal() as session:
+                await session.execute(delete(ModelRecord).where(ModelRecord.id == probe_model_id))
+                await session.commit()
 
 

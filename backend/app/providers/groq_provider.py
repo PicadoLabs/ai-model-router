@@ -2,6 +2,7 @@ import time
 import httpx
 from typing import AsyncGenerator, Dict, Any, Optional
 from app.providers.base import ModelProvider, StreamEvent
+from app.providers.streaming import iter_openai_compatible_stream_events
 from app.models.schemas import ProviderResponse
 from app.config.settings import get_settings
 
@@ -159,27 +160,13 @@ class GroqProvider(ModelProvider):
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
-        finish_reason: Optional[str] = None
-        try:
-            async with httpx.AsyncClient(timeout=settings.PROVIDER_TIMEOUT_SECONDS) as client:
-                async with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if line.startswith("data: ") and not line.endswith("[DONE]"):
-                            import json
-                            data = json.loads(line[6:])
-                            choices = data.get("choices") or []
-                            if not choices:
-                                continue
-                            choice = choices[0]
-                            delta = choice.get("delta", {}).get("content", "")
-                            if delta:
-                                yield StreamEvent(delta=delta)
-                            if choice.get("finish_reason"):
-                                finish_reason = choice["finish_reason"]
-            yield StreamEvent(finish_reason=finish_reason or "stop")
-        except Exception as exc:
-            yield StreamEvent(error=f"Groq streaming error: {str(exc)}")
+        async for event in iter_openai_compatible_stream_events(
+            endpoint=endpoint,
+            headers=headers,
+            payload=payload,
+            provider_label="Groq",
+        ):
+            yield event
 
     async def check_health(self) -> Dict[str, Any]:
         if not self.api_key:

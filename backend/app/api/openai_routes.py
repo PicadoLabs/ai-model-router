@@ -95,11 +95,27 @@ class OpenAIChatMessage(BaseModel):
 class OpenAIChatCompletionRequest(BaseModel):
     model: Optional[str] = "auto"
     messages: List[OpenAIChatMessage] = Field(..., min_length=1)
-    temperature: Optional[float] = 0.7
+    temperature: Optional[float] = Field(0.7, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(None, gt=0)
     max_completion_tokens: Optional[int] = Field(None, gt=0)
     stream: bool = False
+    stream_options: Optional[Dict[str, Any]] = None
     user: Optional[str] = None
+    # Options below are declared so they are validated explicitly. Model Router only
+    # accepts their no-op values; anything that would change the output is rejected.
+    n: Optional[int] = None
+    stop: Optional[Union[str, List[str]]] = None
+    top_p: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    presence_penalty: Optional[float] = None
+    logit_bias: Optional[Dict[str, Any]] = None
+    logprobs: Optional[bool] = None
+    top_logprobs: Optional[int] = None
+    seed: Optional[int] = None
+    modalities: Optional[List[str]] = None
+    audio: Optional[Dict[str, Any]] = None
+    prediction: Optional[Dict[str, Any]] = None
+    web_search_options: Optional[Dict[str, Any]] = None
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
     functions: Optional[List[Dict[str, Any]]] = None
@@ -109,37 +125,117 @@ class OpenAIChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+SUPPORTED_MESSAGE_ROLES = {"system", "developer", "user", "assistant"}
+
+
+def openai_error(
+    status_code: int,
+    message: str,
+    *,
+    error_type: str = "invalid_request_error",
+    param: Optional[str] = None,
+    code: Optional[str] = None,
+) -> HTTPException:
+    """Build an HTTPException whose body follows the OpenAI `{"error": {...}}` schema."""
+    return HTTPException(
+        status_code=status_code,
+        detail={
+            "error": {
+                "message": message,
+                "type": error_type,
+                "param": param,
+                "code": code,
+            }
+        },
+    )
+
+
+def _unsupported(params: List[str]) -> HTTPException:
+    return openai_error(
+        400,
+        (
+            f"Unsupported OpenAI parameter(s): {', '.join(params)}. "
+            "Model Router does not support these values yet."
+        ),
+        param=params[0],
+        code="unsupported_parameter",
+    )
+
+
 def _validate_supported_options(req: OpenAIChatCompletionRequest) -> None:
-    """Reject unsupported OpenAI generation options explicitly instead of silently ignoring them."""
+    """
+    Reject OpenAI options that would change the output but cannot be honored, instead of
+    silently ignoring them. `null` and no-op values (e.g. `n=1`, `top_p=1`) stay accepted.
+    """
     unsupported: List[str] = []
-    if req.tools is not None:
-        unsupported.append("tools")
-    if req.tool_choice is not None:
-        unsupported.append("tool_choice")
-    if req.functions is not None:
-        unsupported.append("functions")
-    if req.function_call is not None:
-        unsupported.append("function_call")
-    if req.response_format is not None:
-        fmt_type = req.response_format.get("type") if isinstance(req.response_format, dict) else None
-        if fmt_type != "text":
-            unsupported.append("response_format")
+
+    def check(name: str, value: Any, *no_op_values: Any) -> None:
+        if value is not None and value not in no_op_values:
+            unsupported.append(name)
+
+    check("n", req.n, 1)
+    check("stop", req.stop, "", [])
+    check("top_p", req.top_p, 1, 1.0)
+    check("frequency_penalty", req.frequency_penalty, 0, 0.0)
+    check("presence_penalty", req.presence_penalty, 0, 0.0)
+    check("logit_bias", req.logit_bias, {})
+    check("logprobs", req.logprobs, False)
+    check("top_logprobs", req.top_logprobs, 0)
+    check("seed", req.seed)
+    check("modalities", req.modalities, ["text"])
+    check("audio", req.audio)
+    check("prediction", req.prediction)
+    check("web_search_options", req.web_search_options)
+    check("tools", req.tools)
+    check("tool_choice", req.tool_choice)
+    check("functions", req.functions)
+    check("function_call", req.function_call)
+    if req.response_format is not None and req.response_format.get("type") != "text":
+        unsupported.append("response_format")
 
     if unsupported:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": {
-                    "message": (
-                        f"Unsupported OpenAI generation parameter(s): {', '.join(unsupported)}. "
-                        "These parameters are not yet supported by Model Router."
-                    ),
-                    "type": "invalid_request_error",
-                    "param": unsupported[0],
-                    "code": "unsupported_parameter",
-                }
-            },
+        raise _unsupported(unsupported)
+
+    if req.stream_options is not None and not req.stream:
+        raise openai_error(
+            400,
+            "The 'stream_options' parameter is only allowed when 'stream' is enabled.",
+            param="stream_options",
+            code="invalid_value",
         )
+
+
+def _validate_messages(messages: List[OpenAIChatMessage]) -> None:
+    """
+    Reject message roles and content parts that cannot be forwarded to providers (images,
+    audio, files, tool calls) so a request never succeeds with silently dropped input.
+    """
+    for i, msg in enumerate(messages):
+        role = msg.role.strip().lower()
+        if role not in SUPPORTED_MESSAGE_ROLES:
+            raise openai_error(
+                400,
+                f"Unsupported message role '{msg.role}'. Supported roles: system, developer, user, assistant.",
+                param=f"messages[{i}].role",
+                code="unsupported_parameter",
+            )
+        extras = msg.model_extra or {}
+        for field in ("tool_calls", "function_call", "audio"):
+            if extras.get(field):
+                raise _unsupported([f"messages[{i}].{field}"])
+        if isinstance(msg.content, list):
+            for j, part in enumerate(msg.content):
+                part_type = part.get("type") if isinstance(part, dict) else None
+                if part_type != "text" or not isinstance(part.get("text"), str):
+                    raise openai_error(
+                        400,
+                        (
+                            f"Unsupported content part type '{part_type}'. "
+                            "Only 'text' content parts are supported."
+                        ),
+                        param=f"messages[{i}].content[{j}]",
+                        code="unsupported_parameter",
+                    )
 
 
 def _extract_text_content(content: Union[str, List[Dict[str, Any]], None]) -> str:
@@ -147,13 +243,15 @@ def _extract_text_content(content: Union[str, List[Dict[str, Any]], None]) -> st
         return ""
     if isinstance(content, str):
         return content
-    parts: List[str] = []
-    for item in content:
-        if isinstance(item, dict) and item.get("type") == "text":
-            text = item.get("text")
-            if isinstance(text, str):
-                parts.append(text)
-    return "\n".join(parts)
+    # Content parts are validated by _validate_messages to be text-only.
+    return "\n".join(part["text"] for part in content)
+
+
+def _estimate_stream_usage(prompt: str, content: str) -> Tuple[int, int]:
+    """Estimate (prompt_tokens, completion_tokens) for streamed responses (~4 chars/token)."""
+    prompt_tokens = max(1, len(prompt) // 4)
+    completion_tokens = max(1, len(content) // 4) if content else 0
+    return prompt_tokens, completion_tokens
 
 
 def _extract_prompts(messages: List[OpenAIChatMessage]) -> Tuple[str, Optional[str]]:
@@ -178,9 +276,11 @@ def _extract_prompts(messages: List[OpenAIChatMessage]) -> Tuple[str, Optional[s
         prompt = "\n".join(f"{role}: {text}" for role, text in conversation_parts)
 
     if not prompt.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="At least one non-system message with text content is required.",
+        raise openai_error(
+            400,
+            "At least one non-system message with text content is required.",
+            param="messages",
+            code="invalid_value",
         )
 
     return prompt, system_prompt
@@ -242,8 +342,7 @@ async def _finalize_stream_telemetry(
                 base_cost = 0.0
                 saved_cost = 0.0
             else:
-                in_tok = max(1, len(prompt) // 4)
-                out_tok = max(1, len(full_content) // 4) if full_content else 0
+                in_tok, out_tok = _estimate_stream_usage(prompt, full_content)
                 actual_meta = next((m for m in models if m.id == model_id), target_meta)
                 cost_in = actual_meta.cost_per_input_token if actual_meta else 0.0
                 cost_out = actual_meta.cost_per_output_token if actual_meta else 0.0
@@ -403,7 +502,9 @@ async def create_openai_chat_completion(
     )
 
     _validate_supported_options(req)
+    _validate_messages(req.messages)
     prompt, system_prompt = _extract_prompts(req.messages)
+    include_usage = bool(req.stream and req.stream_options and req.stream_options.get("include_usage"))
     temperature = req.temperature if req.temperature is not None else 0.7
     effective_max_tokens = (
         req.max_completion_tokens
@@ -583,6 +684,21 @@ async def create_openai_chat_completion(
                     ],
                 }
                 yield f"data: {json.dumps(final_chunk)}\n\n"
+                if include_usage:
+                    prompt_tokens, completion_tokens = _estimate_stream_usage(prompt, full_content)
+                    usage_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": m_id,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                        },
+                    }
+                    yield f"data: {json.dumps(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
             except Exception as exc:
                 err_str = str(exc) or type(exc).__name__

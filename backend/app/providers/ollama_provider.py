@@ -66,7 +66,7 @@ class OllamaProvider(ModelProvider):
 
             return ProviderResponse(
                 content=content,
-                finish_reason="stop" if data.get("done") else "length",
+                finish_reason=(data.get("done_reason") or "stop") if data.get("done") else "length",
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 total_tokens=input_tokens + output_tokens,
@@ -147,22 +147,36 @@ class OllamaProvider(ModelProvider):
             payload["system"] = system_prompt
 
         finish_reason: Optional[str] = None
+        completed = False
         try:
             async with httpx.AsyncClient(timeout=settings.PROVIDER_TIMEOUT_SECONDS) as client:
                 async with client.stream("POST", endpoint, json=payload) as resp:
                     resp.raise_for_status()
                     async for line in resp.aiter_lines():
-                        if line:
-                            import json
-                            data = json.loads(line)
-                            chunk = data.get("response", "")
-                            if chunk:
-                                yield StreamEvent(delta=chunk)
-                            if data.get("done"):
-                                finish_reason = data.get("done_reason") or "stop"
-            yield StreamEvent(finish_reason=finish_reason or "stop")
+                        if not line.strip():
+                            continue
+                        import json
+                        data = json.loads(line)
+                        if data.get("error"):
+                            yield StreamEvent(error=f"Ollama streaming error: {data['error']}")
+                            return
+                        chunk = data.get("response", "")
+                        if chunk:
+                            yield StreamEvent(delta=chunk)
+                        if data.get("done"):
+                            finish_reason = data.get("done_reason") or "stop"
+                            completed = True
+                            break
         except Exception as exc:
-            yield StreamEvent(error=f"Ollama streaming error: {str(exc)}")
+            yield StreamEvent(error=f"Ollama streaming error: {str(exc) or type(exc).__name__}")
+            return
+
+        if not completed:
+            yield StreamEvent(
+                error="Ollama streaming error: upstream stream ended before a terminal completion event"
+            )
+            return
+        yield StreamEvent(finish_reason=finish_reason or "stop")
 
     async def check_health(self) -> Dict[str, Any]:
         try:
