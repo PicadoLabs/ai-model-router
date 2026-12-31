@@ -8,7 +8,8 @@ export function getApiUrl(endpoint: string): string {
 export function getStoredApiKey(): string {
   try {
     const stored = typeof window !== 'undefined' ? window.localStorage.getItem(API_KEY_STORAGE_KEY) : null;
-    if (stored && stored.trim()) {
+    // Distinguish "explicitly cleared" ("") from "no saved override" (null)
+    if (stored !== null) {
       return stored.trim();
     }
   } catch {
@@ -17,17 +18,14 @@ export function getStoredApiKey(): string {
   return (import.meta.env.VITE_API_KEY || '').trim();
 }
 
-export function setStoredApiKey(key: string): void {
+export function setStoredApiKey(key: string): boolean {
   try {
-    if (typeof window === 'undefined') return;
-    const trimmed = key.trim();
-    if (trimmed) {
-      window.localStorage.setItem(API_KEY_STORAGE_KEY, trimmed);
-    } else {
-      window.localStorage.removeItem(API_KEY_STORAGE_KEY);
-    }
+    if (typeof window === 'undefined') return false;
+    // Persist even an empty string so clearing explicitly disables any VITE_API_KEY fallback
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, key.trim());
+    return true;
   } catch {
-    // Ignore storage access errors in restricted environments
+    return false;
   }
 }
 

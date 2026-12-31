@@ -222,19 +222,46 @@ async def test_non_admin_cannot_override_or_disable_key_rate_limits(enforce_auth
 
 @pytest.mark.asyncio
 async def test_seeded_dev_key_is_disabled_when_auth_required():
-    # First simulate dev startup seeding key_dev_default
+    from sqlalchemy import select
+    from app.auth.security import hash_api_key
+
     orig_auth = settings.AUTH_REQUIRED
     orig_env = settings.APP_ENV
     dev_raw_key = "mr_live_dev_master_key_12345"
     try:
-        settings.APP_ENV = "development"
-        settings.AUTH_REQUIRED = False
-        await init_db()
+        # Explicitly guarantee an active seeded dev key exists in DB
+        async with AsyncSessionLocal() as session:
+            existing = (
+                await session.execute(select(ApiKeyRecord).filter_by(id="key_dev_default"))
+            ).scalar_one_or_none()
+            if existing:
+                existing.is_active = True
+            else:
+                session.add(
+                    ApiKeyRecord(
+                        id="key_dev_default",
+                        key_hash=hash_api_key(dev_raw_key),
+                        key_prefix="mr_live_dev_...",
+                        name="Default Development Key",
+                        workspace_id="default",
+                        is_active=True,
+                    )
+                )
+            await session.commit()
 
-        # Now switch to AUTH_REQUIRED=True and re-run init_db()
+        # Switch to AUTH_REQUIRED=True and run startup init_db()
         settings.AUTH_REQUIRED = True
         await init_db()
 
+        # 1. Verify init_db() explicitly deactivated key_dev_default in the database
+        async with AsyncSessionLocal() as session:
+            dev_rec = (
+                await session.execute(select(ApiKeyRecord).filter_by(id="key_dev_default"))
+            ).scalar_one_or_none()
+            assert dev_rec is not None
+            assert dev_rec.is_active is False
+
+        # 2. Verify HTTP authentication also rejects the dev key with 401
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             res = await client.get("/api/keys", headers={"X-API-Key": dev_raw_key})

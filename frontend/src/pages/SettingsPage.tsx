@@ -40,10 +40,17 @@ export const SettingsPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [dashboardApiKey, setDashboardApiKey] = useState<string>(() => getStoredApiKey());
   const [dashboardKeySaved, setDashboardKeySaved] = useState(false);
+  const [dashboardKeyError, setDashboardKeyError] = useState<string | null>(null);
 
   const handleSaveDashboardKey = (e: React.FormEvent) => {
     e.preventDefault();
-    setStoredApiKey(dashboardApiKey);
+    const ok = setStoredApiKey(dashboardApiKey);
+    if (!ok) {
+      setDashboardKeySaved(false);
+      setDashboardKeyError('Unable to save API key to browser storage.');
+      return;
+    }
+    setDashboardKeyError(null);
     setDashboardKeySaved(true);
     setTimeout(() => setDashboardKeySaved(false), 2000);
     loadData();
@@ -156,6 +163,9 @@ export const SettingsPage: React.FC = () => {
             {dashboardKeySaved ? 'SAVED' : 'SAVE KEY'}
           </button>
         </div>
+        {dashboardKeyError && (
+          <p className="text-xs text-red-400">{dashboardKeyError}</p>
+        )}
       </form>
 
       {/* 1. API Keys & Workspace Management */}
