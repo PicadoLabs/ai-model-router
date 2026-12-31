@@ -157,3 +157,30 @@ async def get_auth_context(
         rate_limit_rpm=rpm,
         rate_limit_tpm=tpm,
     )
+
+
+def is_admin_context(auth: AuthContext) -> bool:
+    """
+    Returns True when the caller has administrative privileges:
+    - Unauthenticated local development mode (AUTH_REQUIRED=False), or
+    - Authenticated with an API key belonging to the primary 'default' workspace.
+    """
+    return (not auth.is_authenticated) or auth.workspace_id == "default"
+
+
+def require_admin_access(auth: AuthContext) -> None:
+    """Enforces administrator privileges for global management operations."""
+    if not is_admin_context(auth):
+        raise HTTPException(
+            status_code=403,
+            detail="Administrator privileges required for this operation.",
+        )
+
+
+def require_workspace_access(auth: AuthContext, target_workspace_id: str) -> None:
+    """Enforces that tenant callers can only access resources within their own workspace."""
+    if not is_admin_context(auth) and auth.workspace_id != target_workspace_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: cannot access resources belonging to another workspace.",
+        )

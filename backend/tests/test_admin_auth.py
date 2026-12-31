@@ -1,0 +1,188 @@
+import uuid
+import pytest
+from httpx import AsyncClient, ASGITransport
+from main import app
+from app.storage.database import init_db, AsyncSessionLocal
+from app.storage.models import ApiKeyRecord, WorkspaceRecord
+from app.auth.security import generate_api_key
+from app.config.settings import get_settings
+
+settings = get_settings()
+
+
+@pytest.fixture(autouse=True)
+async def setup_database():
+    await init_db()
+
+
+@pytest.fixture
+def enforce_auth():
+    original = settings.AUTH_REQUIRED
+    settings.AUTH_REQUIRED = True
+    try:
+        yield
+    finally:
+        settings.AUTH_REQUIRED = original
+
+
+async def _seed_workspace_and_key(workspace_id: str, key_name: str):
+    raw_key, key_hash, key_prefix = generate_api_key()
+    key_id = f"key_{uuid.uuid4().hex[:8]}"
+    async with AsyncSessionLocal() as session:
+        if workspace_id != "default":
+            session.add(
+                WorkspaceRecord(
+                    id=workspace_id,
+                    name=f"Workspace {workspace_id}",
+                    is_active=True,
+                )
+            )
+            await session.flush()
+        session.add(
+            ApiKeyRecord(
+                id=key_id,
+                key_hash=key_hash,
+                key_prefix=key_prefix,
+                name=key_name,
+                workspace_id=workspace_id,
+                is_active=True,
+            )
+        )
+        await session.commit()
+    return key_id, raw_key
+
+
+@pytest.mark.asyncio
+async def test_admin_endpoints_reject_unauthenticated_when_auth_required(enforce_auth):
+    transport = ASGITransport(app=app)
+    rule_payload = {
+        "name": "Test Rule",
+        "condition_field": "task_type",
+        "condition_operator": "==",
+        "condition_value": "CODING",
+        "action_type": "FORCE_TIER",
+        "action_target": "POWER",
+    }
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # API keys
+        assert (await client.get("/api/keys")).status_code == 401
+        assert (await client.post("/api/keys", json={"name": "unauth"})).status_code == 401
+        assert (await client.delete("/api/keys/key_nonexistent")).status_code == 401
+
+        # Workspaces
+        assert (await client.get("/api/workspaces")).status_code == 401
+        assert (await client.post("/api/workspaces", json={"name": "unauth"})).status_code == 401
+        assert (await client.get("/api/workspaces/default")).status_code == 401
+        assert (await client.put("/api/workspaces/default", json={"name": "hacked"})).status_code == 401
+
+        # Routing rules
+        assert (await client.get("/api/rules")).status_code == 401
+        assert (await client.post("/api/rules", json=rule_payload)).status_code == 401
+        assert (await client.put("/api/rules/rule-code-reasoning", json=rule_payload)).status_code == 401
+        assert (await client.delete("/api/rules/rule-code-reasoning")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_tenant_isolation_on_keys_workspaces_and_rules(enforce_auth):
+    ws_a = f"ws_a_{uuid.uuid4().hex[:6]}"
+    ws_b = f"ws_b_{uuid.uuid4().hex[:6]}"
+    key_a_id, key_a = await _seed_workspace_and_key(ws_a, "Tenant A Key")
+    key_b_id, _key_b = await _seed_workspace_and_key(ws_b, "Tenant B Key")
+
+    headers_a = {"X-API-Key": key_a}
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Tenant A listing keys only sees Tenant A keys (never Tenant B)
+        res_list = await client.get("/api/keys", headers=headers_a)
+        assert res_list.status_code == 200
+        listed = res_list.json()
+        assert len(listed) >= 1
+        assert all(k["workspace_id"] == ws_a for k in listed)
+        assert not any(k["id"] == key_b_id for k in listed)
+
+        # 2. Tenant A explicitly querying Tenant B's keys is forbidden
+        res_cross_list = await client.get(f"/api/keys?workspace_id={ws_b}", headers=headers_a)
+        assert res_cross_list.status_code == 403
+
+        # 3. Tenant A cannot create a key in Tenant B or default workspace
+        assert (
+            await client.post("/api/keys", json={"name": "cross", "workspace_id": ws_b}, headers=headers_a)
+        ).status_code == 403
+        assert (
+            await client.post("/api/keys", json={"name": "master", "workspace_id": "default"}, headers=headers_a)
+        ).status_code == 403
+
+        # 4. Tenant A can create and revoke a key in its own workspace
+        res_own_create = await client.post("/api/keys", json={"name": "own-key"}, headers=headers_a)
+        assert res_own_create.status_code == 200
+        own_key_data = res_own_create.json()
+        assert own_key_data["workspace_id"] == ws_a
+
+        res_own_revoke = await client.delete(f"/api/keys/{own_key_data['id']}", headers=headers_a)
+        assert res_own_revoke.status_code == 200
+
+        # 5. Tenant A cannot revoke Tenant B's key
+        res_cross_revoke = await client.delete(f"/api/keys/{key_b_id}", headers=headers_a)
+        assert res_cross_revoke.status_code == 403
+
+        # 6. Tenant A only sees its own workspace and cannot inspect/create/modify other workspaces
+        res_ws_list = await client.get("/api/workspaces", headers=headers_a)
+        assert res_ws_list.status_code == 200
+        assert [w["id"] for w in res_ws_list.json()] == [ws_a]
+
+        assert (await client.get(f"/api/workspaces/{ws_a}", headers=headers_a)).status_code == 200
+        assert (await client.get(f"/api/workspaces/{ws_b}", headers=headers_a)).status_code == 403
+        assert (await client.post("/api/workspaces", json={"name": "Unauthorized WS"}, headers=headers_a)).status_code == 403
+        assert (await client.put(f"/api/workspaces/{ws_b}", json={"is_active": False}, headers=headers_a)).status_code == 403
+
+        # 7. Tenant A can read rules, but cannot create/update/delete global routing rules
+        assert (await client.get("/api/rules", headers=headers_a)).status_code == 200
+        rule_payload = {
+            "name": "Unauthorized Rule",
+            "condition_field": "task_type",
+            "condition_operator": "==",
+            "condition_value": "CODING",
+            "action_type": "FORCE_TIER",
+            "action_target": "FAST",
+        }
+        assert (await client.post("/api/rules", json=rule_payload, headers=headers_a)).status_code == 403
+        assert (await client.put("/api/rules/rule-code-reasoning", json=rule_payload, headers=headers_a)).status_code == 403
+        assert (await client.delete("/api/rules/rule-code-reasoning", headers=headers_a)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_workspace_key_has_full_management_access(enforce_auth):
+    _admin_key_id, admin_key = await _seed_workspace_and_key("default", "Admin Master Key")
+    headers = {"Authorization": f"Bearer {admin_key}"}
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Workspace CRUD
+        ws_id = f"ws_adm_{uuid.uuid4().hex[:6]}"
+        res_ws = await client.post("/api/workspaces", json={"id": ws_id, "name": "Admin Created"}, headers=headers)
+        assert res_ws.status_code == 200
+        assert (await client.put(f"/api/workspaces/{ws_id}", json={"rate_limit_rpm": 240}, headers=headers)).status_code == 200
+
+        # API Key CRUD across workspaces
+        res_key = await client.post("/api/keys", json={"name": "Managed Key", "workspace_id": ws_id}, headers=headers)
+        assert res_key.status_code == 200
+        managed_key_id = res_key.json()["id"]
+        assert (await client.get(f"/api/keys?workspace_id={ws_id}", headers=headers)).status_code == 200
+        assert (await client.delete(f"/api/keys/{managed_key_id}", headers=headers)).status_code == 200
+
+        # Routing Rule CRUD
+        rule_id = f"rule-{uuid.uuid4().hex[:6]}"
+        rule_payload = {
+            "id": rule_id,
+            "name": "Admin Rule",
+            "condition_field": "task_type",
+            "condition_operator": "==",
+            "condition_value": "CODING",
+            "action_type": "FORCE_TIER",
+            "action_target": "POWER",
+        }
+        assert (await client.post("/api/rules", json=rule_payload, headers=headers)).status_code == 200
+        rule_payload["priority"] = 20
+        assert (await client.put(f"/api/rules/{rule_id}", json=rule_payload, headers=headers)).status_code == 200
+        assert (await client.delete(f"/api/rules/{rule_id}", headers=headers)).status_code == 200

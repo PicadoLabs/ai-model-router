@@ -30,7 +30,15 @@ from app.storage.models import (
     WorkspaceRecord,
     ApiKeyRecord,
 )
-from app.auth.security import get_auth_context, AuthContext, generate_api_key, hash_api_key
+from app.auth.security import (
+    get_auth_context,
+    AuthContext,
+    generate_api_key,
+    hash_api_key,
+    is_admin_context,
+    require_admin_access,
+    require_workspace_access,
+)
 from app.auth.rate_limiter import rate_limiter
 from app.router.thompson_sampling import thompson_bandit
 from app.models.schemas import (
@@ -135,7 +143,7 @@ class WorkspaceUpdateRequest(BaseModel):
 
 class ApiKeyCreateRequest(BaseModel):
     name: str
-    workspace_id: Optional[str] = "default"
+    workspace_id: Optional[str] = None
     rate_limit_rpm: Optional[int] = None
     rate_limit_tpm: Optional[int] = None
 
@@ -965,13 +973,21 @@ async def get_savings(baseline_model: Optional[str] = None, db: AsyncSession = D
 
 # Rules Endpoints
 @router.get("/api/rules")
-async def list_rules(db: AsyncSession = Depends(get_db)):
+async def list_rules(
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
     res = await db.execute(select(RoutingRuleRecord).order_by(desc(RoutingRuleRecord.priority)))
     return res.scalars().all()
 
 
 @router.post("/api/rules")
-async def create_rule(req: RuleCreateRequest, db: AsyncSession = Depends(get_db)):
+async def create_rule(
+    req: RuleCreateRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    require_admin_access(auth)
     rule_id = req.id or f"rule-{uuid.uuid4().hex[:8]}"
     record = RoutingRuleRecord(
         id=rule_id,
@@ -991,7 +1007,13 @@ async def create_rule(req: RuleCreateRequest, db: AsyncSession = Depends(get_db)
 
 
 @router.put("/api/rules/{rule_id}")
-async def update_rule(rule_id: str, req: RuleCreateRequest, db: AsyncSession = Depends(get_db)):
+async def update_rule(
+    rule_id: str,
+    req: RuleCreateRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    require_admin_access(auth)
     res = await db.execute(select(RoutingRuleRecord).filter_by(id=rule_id))
     rule = res.scalar_one_or_none()
     if not rule:
@@ -1010,7 +1032,12 @@ async def update_rule(rule_id: str, req: RuleCreateRequest, db: AsyncSession = D
 
 
 @router.delete("/api/rules/{rule_id}")
-async def delete_rule(rule_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_rule(
+    rule_id: str,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    require_admin_access(auth)
     res = await db.execute(select(RoutingRuleRecord).filter_by(id=rule_id))
     rule = res.scalar_one_or_none()
     if not rule:
@@ -1043,19 +1070,26 @@ async def list_experiments(db: AsyncSession = Depends(get_db)):
 
 # Workspaces
 @router.get("/api/workspaces")
-async def list_workspaces(db: AsyncSession = Depends(get_db)):
-    res = await db.execute(select(WorkspaceRecord))
+async def list_workspaces(
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    ws_query = select(WorkspaceRecord)
+    if not is_admin_context(auth):
+        ws_query = ws_query.filter_by(id=auth.workspace_id)
+    res = await db.execute(ws_query)
     workspaces = res.scalars().all()
     if not workspaces:
         return []
     
-    agg_res = await db.execute(
-        select(
-            RequestRecord.workspace_id,
-            func.count(RequestRecord.request_id).label("total_requests"),
-            func.coalesce(func.sum(RequestRecord.estimated_cost), 0.0).label("total_spend"),
-        ).group_by(RequestRecord.workspace_id)
+    agg_query = select(
+        RequestRecord.workspace_id,
+        func.count(RequestRecord.request_id).label("total_requests"),
+        func.coalesce(func.sum(RequestRecord.estimated_cost), 0.0).label("total_spend"),
     )
+    if not is_admin_context(auth):
+        agg_query = agg_query.where(RequestRecord.workspace_id == auth.workspace_id)
+    agg_res = await db.execute(agg_query.group_by(RequestRecord.workspace_id))
     stats_by_workspace = {
         row.workspace_id: (int(row.total_requests or 0), float(row.total_spend or 0.0))
         for row in agg_res.all()
@@ -1063,7 +1097,7 @@ async def list_workspaces(db: AsyncSession = Depends(get_db)):
 
     items = []
     for ws in workspaces:
-        total_requests, total_spend = stats_by_workspace.get(ws.id, (0,0.0))
+        total_requests, total_spend = stats_by_workspace.get(ws.id, (0, 0.0))
         items.append(
             {
                 "id": ws.id,
@@ -1084,7 +1118,12 @@ async def list_workspaces(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/api/workspaces")
-async def create_workspace(req: WorkspaceCreateRequest, db: AsyncSession = Depends(get_db)):
+async def create_workspace(
+    req: WorkspaceCreateRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    require_admin_access(auth)
     ws_id = req.id or f"ws_{uuid.uuid4().hex[:8]}"
     existing = await db.execute(select(WorkspaceRecord).filter_by(id=ws_id))
     if existing.scalar_one_or_none():
@@ -1105,7 +1144,12 @@ async def create_workspace(req: WorkspaceCreateRequest, db: AsyncSession = Depen
 
 
 @router.get("/api/workspaces/{workspace_id}")
-async def get_workspace(workspace_id: str, db: AsyncSession = Depends(get_db)):
+async def get_workspace(
+    workspace_id: str,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    require_workspace_access(auth, workspace_id)
     res = await db.execute(select(WorkspaceRecord).filter_by(id=workspace_id))
     ws = res.scalar_one_or_none()
     if not ws:
@@ -1114,7 +1158,13 @@ async def get_workspace(workspace_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.put("/api/workspaces/{workspace_id}")
-async def update_workspace(workspace_id: str, req: WorkspaceUpdateRequest, db: AsyncSession = Depends(get_db)):
+async def update_workspace(
+    workspace_id: str,
+    req: WorkspaceUpdateRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    require_admin_access(auth)
     res = await db.execute(select(WorkspaceRecord).filter_by(id=workspace_id))
     ws = res.scalar_one_or_none()
     if not ws:
@@ -1139,9 +1189,17 @@ async def update_workspace(workspace_id: str, req: WorkspaceUpdateRequest, db: A
 
 # API Keys
 @router.get("/api/keys")
-async def list_api_keys(workspace_id: Optional[str] = None, db: AsyncSession = Depends(get_db)):
+async def list_api_keys(
+    workspace_id: Optional[str] = None,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
     query = select(ApiKeyRecord)
-    if workspace_id:
+    if not is_admin_context(auth):
+        if workspace_id is not None:
+            require_workspace_access(auth, workspace_id)
+        query = query.filter_by(workspace_id=auth.workspace_id)
+    elif workspace_id:
         query = query.filter_by(workspace_id=workspace_id)
     res = await db.execute(query)
     keys = res.scalars().all()
@@ -1163,11 +1221,18 @@ async def list_api_keys(workspace_id: Optional[str] = None, db: AsyncSession = D
 
 
 @router.post("/api/keys")
-async def create_api_key(req: ApiKeyCreateRequest, db: AsyncSession = Depends(get_db)):
+async def create_api_key(
+    req: ApiKeyCreateRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    target_workspace_id = req.workspace_id or auth.workspace_id
+    require_workspace_access(auth, target_workspace_id)
+
     # Verify workspace exists
-    ws_res = await db.execute(select(WorkspaceRecord).filter_by(id=req.workspace_id))
+    ws_res = await db.execute(select(WorkspaceRecord).filter_by(id=target_workspace_id))
     if not ws_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail=f"Workspace '{req.workspace_id}' not found")
+        raise HTTPException(status_code=404, detail=f"Workspace '{target_workspace_id}' not found")
     
     raw_key, key_hash, key_prefix = generate_api_key()
     key_id = f"key_{uuid.uuid4().hex[:8]}"
@@ -1176,7 +1241,7 @@ async def create_api_key(req: ApiKeyCreateRequest, db: AsyncSession = Depends(ge
         key_hash=key_hash,
         key_prefix=key_prefix,
         name=req.name,
-        workspace_id=req.workspace_id,
+        workspace_id=target_workspace_id,
         rate_limit_rpm=req.rate_limit_rpm,
         rate_limit_tpm=req.rate_limit_tpm,
         is_active=True,
@@ -1196,11 +1261,16 @@ async def create_api_key(req: ApiKeyCreateRequest, db: AsyncSession = Depends(ge
 
 
 @router.delete("/api/keys/{key_id}")
-async def revoke_api_key(key_id: str, db: AsyncSession = Depends(get_db)):
+async def revoke_api_key(
+    key_id: str,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
     res = await db.execute(select(ApiKeyRecord).filter_by(id=key_id))
     key = res.scalar_one_or_none()
     if not key:
         raise HTTPException(status_code=404, detail="API key not found")
+    require_workspace_access(auth, key.workspace_id)
     key.is_active = False
     await db.commit()
     return {"status": "revoked", "id": key_id}
