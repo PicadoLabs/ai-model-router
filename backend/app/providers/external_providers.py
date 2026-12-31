@@ -289,8 +289,10 @@ class AnthropicProvider(ModelProvider):
         if resp.error:
             yield StreamEvent(error=resp.error)
             return
-        for word in resp.content.split(" "):
-            yield StreamEvent(delta=word + " ")
+        if resp.content:
+            words = resp.content.split(" ")
+            for i, word in enumerate(words):
+                yield StreamEvent(delta=word if i == len(words) - 1 else word + " ")
         yield StreamEvent(finish_reason=resp.finish_reason or "stop")
 
     async def check_health(self) -> Dict[str, Any]:
@@ -402,8 +404,10 @@ class GeminiProvider(ModelProvider):
         if resp.error:
             yield StreamEvent(error=resp.error)
             return
-        for word in resp.content.split(" "):
-            yield StreamEvent(delta=word + " ")
+        if resp.content:
+            words = resp.content.split(" ")
+            for i, word in enumerate(words):
+                yield StreamEvent(delta=word if i == len(words) - 1 else word + " ")
         yield StreamEvent(finish_reason=resp.finish_reason or "stop")
 
     async def check_health(self) -> Dict[str, Any]:

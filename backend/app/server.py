@@ -16,7 +16,7 @@ from app.config.settings import get_settings
 from app.storage.database import init_db, AsyncSessionLocal
 from app.storage.models import RequestRecord
 from app.api.routes import router as api_router
-from app.api.openai_routes import router as openai_router
+from app.api.openai_routes import router as openai_router, drain_background_tasks
 
 import logging
 from app.storage.redis_client import init_redis, close_redis
@@ -35,6 +35,11 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Failed to initialize Redis during startup: {e}")
     yield
+    # Drain pending streamed telemetry/budget tasks before teardown
+    try:
+        await drain_background_tasks(timeout=5.0)
+    except Exception:
+        pass
     # Clean teardown on shutdown
     try:
         await close_redis()

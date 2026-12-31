@@ -100,8 +100,46 @@ class OpenAIChatCompletionRequest(BaseModel):
     max_completion_tokens: Optional[int] = Field(None, gt=0)
     stream: bool = False
     user: Optional[str] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    functions: Optional[List[Dict[str, Any]]] = None
+    function_call: Optional[Any] = None
+    response_format: Optional[Dict[str, Any]] = None
 
     model_config = ConfigDict(extra="allow")
+
+
+def _validate_supported_options(req: OpenAIChatCompletionRequest) -> None:
+    """Reject unsupported OpenAI generation options explicitly instead of silently ignoring them."""
+    unsupported: List[str] = []
+    if req.tools is not None:
+        unsupported.append("tools")
+    if req.tool_choice is not None:
+        unsupported.append("tool_choice")
+    if req.functions is not None:
+        unsupported.append("functions")
+    if req.function_call is not None:
+        unsupported.append("function_call")
+    if req.response_format is not None:
+        fmt_type = req.response_format.get("type") if isinstance(req.response_format, dict) else None
+        if fmt_type != "text":
+            unsupported.append("response_format")
+
+    if unsupported:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": (
+                        f"Unsupported OpenAI generation parameter(s): {', '.join(unsupported)}. "
+                        "These parameters are not yet supported by Model Router."
+                    ),
+                    "type": "invalid_request_error",
+                    "param": unsupported[0],
+                    "code": "unsupported_parameter",
+                }
+            },
+        )
 
 
 def _extract_text_content(content: Union[str, List[Dict[str, Any]], None]) -> str:
@@ -197,30 +235,38 @@ async def _finalize_stream_telemetry(
     """
     try:
         async with AsyncSessionLocal() as stream_db:
-            in_tok = max(1, len(prompt) // 4)
-            out_tok = max(1, len(full_content) // 4) if full_content else 0
-            actual_meta = next((m for m in models if m.id == model_id), target_meta)
-            cost_in = actual_meta.cost_per_input_token if actual_meta else 0.0
-            cost_out = actual_meta.cost_per_output_token if actual_meta else 0.0
-            actual_cost = round((in_tok * cost_in) + (out_tok * cost_out), 6)
+            if status == "FAILED" and not full_content:
+                in_tok = 0
+                out_tok = 0
+                actual_cost = 0.0
+                base_cost = 0.0
+                saved_cost = 0.0
+            else:
+                in_tok = max(1, len(prompt) // 4)
+                out_tok = max(1, len(full_content) // 4) if full_content else 0
+                actual_meta = next((m for m in models if m.id == model_id), target_meta)
+                cost_in = actual_meta.cost_per_input_token if actual_meta else 0.0
+                cost_out = actual_meta.cost_per_output_token if actual_meta else 0.0
+                actual_cost = round((in_tok * cost_in) + (out_tok * cost_out), 6)
 
-            res_base = await stream_db.execute(
-                select(ModelRecord).filter_by(id=settings.BASELINE_MODEL_ID)
-            )
-            base_m = res_base.scalar_one_or_none()
-            base_cost = (
-                round(
-                    (in_tok * base_m.cost_per_input_token)
-                    + (out_tok * base_m.cost_per_output_token),
-                    6,
+                res_base = await stream_db.execute(
+                    select(ModelRecord).filter_by(id=settings.BASELINE_MODEL_ID)
                 )
-                if base_m
-                else 0.0
-            )
-            saved_cost = max(0.0, round(base_cost - actual_cost, 6))
+                base_m = res_base.scalar_one_or_none()
+                base_cost = (
+                    round(
+                        (in_tok * base_m.cost_per_input_token)
+                        + (out_tok * base_m.cost_per_output_token),
+                        6,
+                    )
+                    if base_m
+                    else 0.0
+                )
+                saved_cost = max(0.0, round(base_cost - actual_cost, 6))
 
             # Defer commit so budget update and all three records commit atomically together
-            await check_budget_threshold(stream_db, actual_cost, commit=False)
+            if actual_cost > 0.0:
+                await check_budget_threshold(stream_db, actual_cost, commit=False)
 
             req_record = RequestRecord(
                 request_id=req_id,
@@ -301,6 +347,21 @@ def _schedule_stream_finalization(coro: Any) -> asyncio.Task:
     return task
 
 
+async def drain_background_tasks(timeout: float = 5.0) -> None:
+    """Await pending stream-finalization tasks during lifespan shutdown with a bounded timeout."""
+    pending = list(_background_tasks)
+    if not pending:
+        return
+    try:
+        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Timed out after %.1fs waiting for %d stream finalization task(s) on shutdown",
+            timeout,
+            len(pending),
+        )
+
+
 @router.get("/models")
 async def list_openai_models(
     auth: AuthContext = Depends(get_auth_context),
@@ -341,6 +402,7 @@ async def create_openai_chat_completion(
         limit_rpm=auth.rate_limit_rpm,
     )
 
+    _validate_supported_options(req)
     prompt, system_prompt = _extract_prompts(req.messages)
     temperature = req.temperature if req.temperature is not None else 0.7
     effective_max_tokens = (
@@ -419,6 +481,7 @@ async def create_openai_chat_completion(
             status = "FALLBACK" if is_fallback else "SUCCESS"
             t_stream_start = time.perf_counter()
             breaker_completed = False
+            stream_completed = False
             role_emitted = False
 
             try:
@@ -504,6 +567,7 @@ async def create_openai_chat_completion(
 
                 circuit_breaker.record_success(p_id)
                 breaker_completed = True
+                stream_completed = True
 
                 final_chunk = {
                     "id": completion_id,
@@ -542,6 +606,9 @@ async def create_openai_chat_completion(
             finally:
                 if not breaker_completed:
                     circuit_breaker.release_half_open(p_id)
+                if not stream_completed and status != "FAILED":
+                    status = "CANCELLED"
+                    finish_reason = "cancelled"
                 t_total_ms = (time.perf_counter() - t_start) * 1000.0
                 provider_latency_ms = (time.perf_counter() - t_stream_start) * 1000.0
                 _schedule_stream_finalization(

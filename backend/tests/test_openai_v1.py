@@ -356,33 +356,150 @@ async def test_v1_streaming_provider_error_not_emitted_as_assistant_content(monk
         ).scalar_one_or_none()
         assert req_rec is not None
         assert req_rec.status == "FAILED"
+        assert req_rec.estimated_cost == 0.0
+        assert req_rec.total_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_v1_rejects_unsupported_generation_options():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_tools = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [{"role": "user", "content": "Call a tool"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": "required",
+            },
+        )
+        assert res_tools.status_code == 400
+
+        res_fmt = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock-fast",
+                "messages": [{"role": "user", "content": "Return JSON"}],
+                "response_format": {"type": "json_object"},
+            },
+        )
+        assert res_fmt.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_deepseek_and_together_stream_events_report_errors_explicitly():
+    from app.providers.deepseek_provider import DeepSeekProvider
+    from app.providers.together_provider import TogetherProvider
+
+    for provider_cls in (DeepSeekProvider, TogetherProvider):
+        p = provider_cls(api_key="")
+        p.api_key = None
+        events = [e async for e in p.stream_events(prompt="hi", model_id="test-model")]
+        assert len(events) == 1
+        assert events[0].error is not None
+        assert events[0].delta == ""
+
+
+@pytest.mark.asyncio
+async def test_anthropic_and_gemini_stream_events_avoid_trailing_space(monkeypatch):
+    from app.models.schemas import ProviderResponse
+    from app.providers.external_providers import AnthropicProvider, GeminiProvider
+
+    for provider_cls in (AnthropicProvider, GeminiProvider):
+        p = provider_cls(api_key="test-key")
+
+        async def fake_generate(*args, **kwargs):
+            return ProviderResponse(
+                content="hello world",
+                finish_reason="end_turn",
+                is_mock=False,
+                model="test",
+                provider=p.provider_id,
+            )
+
+        monkeypatch.setattr(p, "generate", fake_generate)
+        events = [e async for e in p.stream_events(prompt="hi", model_id="test")]
+        assembled = "".join(e.delta for e in events if e.delta)
+        assert assembled == "hello world"
+        assert events[-1].finish_reason == "end_turn"
 
 
 @pytest.mark.asyncio
 async def test_v1_streaming_completes_half_open_circuit_breaker_probe():
-    # Put mock provider into OPEN state with expired cooldown so next call is a half-open probe
-    circuit_breaker.failures["mock"] = circuit_breaker.failure_threshold
-    circuit_breaker.last_failure_time["mock"] = 0.0
+    from app.providers.base import ModelProvider
+    from app.storage.models import ModelRecord
 
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        async with client.stream(
-            "POST",
-            "/v1/chat/completions",
-            json={
-                "model": "mock-fast",
-                "messages": [{"role": "user", "content": "Half-open recovery probe"}],
-                "stream": True,
-            },
-        ) as sres:
-            assert sres.status_code == 200
-            async for _ in sres.aiter_lines():
-                pass
+    probe_provider_id = "test-recovery"
+    probe_model_id = "test-recovery-model"
+    saw_pending_during_stream = False
 
-    if _background_tasks:
-        await asyncio.gather(*list(_background_tasks))
+    class FakeRecoveryProvider(ModelProvider):
+        def __init__(self):
+            super().__init__(provider_id=probe_provider_id, name="Fake Recovery")
 
-    # Breaker must have recorded success and released the half-open reservation
-    assert circuit_breaker.is_available("mock") is True
-    assert "mock" not in circuit_breaker.half_open_pending
+        async def generate(self, prompt, model_id, system_prompt=None, temperature=0.7, max_tokens=None):
+            raise NotImplementedError
+
+        async def stream(self, prompt, model_id, system_prompt=None, temperature=0.7, max_tokens=None):
+            yield "recovered"
+
+        async def stream_events(self, prompt, model_id, system_prompt=None, temperature=0.7, max_tokens=None):
+            nonlocal saw_pending_during_stream
+            saw_pending_during_stream = circuit_breaker.half_open_pending.get(probe_provider_id) is True
+            yield StreamEvent(delta="recovered")
+            yield StreamEvent(finish_reason="stop")
+
+        async def check_health(self):
+            return {"status": "CONNECTED"}
+
+    provider_registry.register_provider(probe_provider_id, FakeRecoveryProvider())
+    async with AsyncSessionLocal() as session:
+        existing = (
+            await session.execute(select(ModelRecord).filter_by(id=probe_model_id))
+        ).scalar_one_or_none()
+        if not existing:
+            session.add(
+                ModelRecord(
+                    id=probe_model_id,
+                    name="Test Recovery Model",
+                    provider=probe_provider_id,
+                    type="CLOUD",
+                    tier="FAST",
+                    is_active=True,
+                )
+            )
+            await session.commit()
+
+    # Put non-mock provider into OPEN state with expired cooldown so next call is a half-open probe
+    circuit_breaker.failures[probe_provider_id] = circuit_breaker.failure_threshold
+    circuit_breaker.last_failure_time[probe_provider_id] = 0.0
+    circuit_breaker.half_open_pending[probe_provider_id] = False
+
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={
+                    "model": probe_model_id,
+                    "messages": [{"role": "user", "content": "Half-open recovery probe"}],
+                    "stream": True,
+                },
+            ) as sres:
+                assert sres.status_code == 200
+                async for _ in sres.aiter_lines():
+                    pass
+
+        if _background_tasks:
+            await asyncio.gather(*list(_background_tasks))
+
+        # Half-open reservation was active during stream, then cleared and failures reset on success
+        assert saw_pending_during_stream is True
+        assert circuit_breaker.failures.get(probe_provider_id, 0) == 0
+        assert circuit_breaker.half_open_pending.get(probe_provider_id) is False
+        assert circuit_breaker.is_available(probe_provider_id) is True
+    finally:
+        provider_registry._providers.pop(probe_provider_id, None)
+
 
