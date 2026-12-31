@@ -1,8 +1,9 @@
 import random
 import datetime
 from typing import Dict, Tuple, List, Optional
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.storage.models import ModelRewardPosteriorRecord
 from app.config.settings import get_settings
@@ -20,6 +21,47 @@ class ThompsonSamplingBandit:
         # In-memory cache for sub-millisecond route sampling
         # Key: (task_type, model_id) -> {"alpha": float, "beta": float, "pos": int, "neg": int, "total": int}
         self._cache: Dict[Tuple[str, str], Dict[str, float]] = {}
+
+    def _sync_cache_entry(
+        self,
+        key: Tuple[str, str],
+        alpha: float,
+        beta_val: float,
+        pos: int,
+        neg: int,
+        total: int,
+    ) -> Dict[str, float]:
+        values = {
+            "alpha": float(alpha),
+            "beta": float(beta_val),
+            "pos": int(pos),
+            "neg": int(neg),
+            "total": int(total),
+        }
+        if key in self._cache:
+            self._cache[key].update(values)
+        else:
+            self._cache[key] = values
+        return self._cache[key]
+
+    async def hydrate(self, db: AsyncSession) -> int:
+        """
+        Loads persisted Bayesian posteriors from the database into the in-memory cache.
+        Called during application startup to prevent cold-start loss of accumulated learning.
+        """
+        res = await db.execute(select(ModelRewardPosteriorRecord))
+        records = res.scalars().all()
+        for r in records:
+            key = (r.task_type.upper(), r.model_id.lower())
+            self._sync_cache_entry(
+                key=key,
+                alpha=r.alpha,
+                beta_val=r.beta_param,
+                pos=r.positive_feedback,
+                neg=r.negative_feedback,
+                total=r.total_samples,
+            )
+        return len(records)
 
     def _get_or_init_prior(self, task_type: str, model_id: str, base_quality: float) -> Dict[str, float]:
         key = (task_type.upper(), model_id.lower())
@@ -76,47 +118,74 @@ class ThompsonSamplingBandit:
         db: AsyncSession,
     ):
         """
-        Updates Beta posterior parameters based on user rating (+1 or -1)
-        and persists to database.
+        Atomically updates Beta posterior parameters based on user rating (+1 or -1)
+        in the database and synchronizes the in-memory cache with the committed state.
         """
-        key = (task_type.upper(), model_id.lower())
-        record_id = f"mrp_{task_type.upper()}_{model_id.lower()}"
+        task_upper = task_type.upper()
+        model_lower = model_id.lower()
+        key = (task_upper, model_lower)
+        record_id = f"mrp_{task_upper}_{model_lower}"
 
-        # 1. Update in-memory state
-        prior = self._get_or_init_prior(task_type, model_id, 0.80)
-        if rating > 0:
-            prior["alpha"] += 1.0
-            prior["pos"] += 1
-        else:
-            prior["beta"] += 1.0
-            prior["neg"] += 1
-        prior["total"] += 1
+        is_positive = rating > 0
+        alpha_delta = 1.0 if is_positive else 0.0
+        beta_delta = 0.0 if is_positive else 1.0
+        pos_delta = 1 if is_positive else 0
+        neg_delta = 0 if is_positive else 1
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
 
-        # 2. Persist to DB
-        res = await db.execute(select(ModelRewardPosteriorRecord).filter_by(id=record_id))
-        rec = res.scalar_one_or_none()
+        update_stmt = (
+            update(ModelRewardPosteriorRecord)
+            .where(ModelRewardPosteriorRecord.id == record_id)
+            .values(
+                alpha=ModelRewardPosteriorRecord.alpha + alpha_delta,
+                beta_param=ModelRewardPosteriorRecord.beta_param + beta_delta,
+                positive_feedback=ModelRewardPosteriorRecord.positive_feedback + pos_delta,
+                negative_feedback=ModelRewardPosteriorRecord.negative_feedback + neg_delta,
+                total_samples=ModelRewardPosteriorRecord.total_samples + 1,
+                updated_at=now_utc,
+            )
+        )
 
-        if rec:
-            rec.alpha = prior["alpha"]
-            rec.beta_param = prior["beta"]
-            rec.positive_feedback = int(prior["pos"])
-            rec.negative_feedback = int(prior["neg"])
-            rec.total_samples = int(prior["total"])
-            rec.updated_at = datetime.datetime.now(datetime.timezone.utc)
-        else:
+        # 1. Try atomic SQL UPDATE first to avoid overwriting concurrent or prior DB state
+        result = await db.execute(update_stmt)
+
+        if result.rowcount == 0:
+            # No persisted row yet — initialize from in-memory prior (if present) or default 0.80
+            prior = self._get_or_init_prior(task_type, model_id, 0.80)
             rec = ModelRewardPosteriorRecord(
                 id=record_id,
-                task_type=task_type.upper(),
-                model_id=model_id.lower(),
-                alpha=prior["alpha"],
-                beta_param=prior["beta"],
-                positive_feedback=int(prior["pos"]),
-                negative_feedback=int(prior["neg"]),
-                total_samples=int(prior["total"]),
+                task_type=task_upper,
+                model_id=model_lower,
+                alpha=prior["alpha"] + alpha_delta,
+                beta_param=prior["beta"] + beta_delta,
+                positive_feedback=pos_delta,
+                negative_feedback=neg_delta,
+                total_samples=1,
+                updated_at=now_utc,
             )
             db.add(rec)
+            try:
+                await db.commit()
+            except IntegrityError:
+                # Another worker inserted the row concurrently; retry the atomic UPDATE
+                await db.rollback()
+                await db.execute(update_stmt)
+                await db.commit()
+        else:
+            await db.commit()
 
-        await db.commit()
+        # 2. Refresh in-memory cache from authoritative DB state
+        res = await db.execute(select(ModelRewardPosteriorRecord).filter_by(id=record_id))
+        persisted = res.scalar_one_or_none()
+        if persisted:
+            self._sync_cache_entry(
+                key=key,
+                alpha=persisted.alpha,
+                beta_val=persisted.beta_param,
+                pos=persisted.positive_feedback,
+                neg=persisted.negative_feedback,
+                total=persisted.total_samples,
+            )
 
     async def get_stats(self, db: AsyncSession, task_type: Optional[str] = None) -> List[Dict]:
         """
