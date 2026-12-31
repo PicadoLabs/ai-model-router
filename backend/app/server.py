@@ -16,6 +16,7 @@ from app.config.settings import get_settings
 from app.storage.database import init_db, AsyncSessionLocal
 from app.storage.models import RequestRecord
 from app.api.routes import router as api_router
+from app.api.openai_routes import router as openai_router
 
 import logging
 from app.storage.redis_client import init_redis, close_redis
@@ -68,6 +69,7 @@ def setup_cors(app: FastAPI, allowed_origins: Optional[List[str]] = None) -> Non
 setup_cors(app)
 
 app.include_router(api_router)
+app.include_router(openai_router)
 
 
 # The live traffic SSE stream endpoint is provided by api_router (/api/traffic/stream).
@@ -95,7 +97,13 @@ if os.path.exists(STATIC_DIR):
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        if full_path.startswith("api/") or full_path.startswith("docs") or full_path.startswith("openapi.json"):
+        if (
+            full_path.startswith("api/")
+            or full_path == "v1"
+            or full_path.startswith("v1/")
+            or full_path.startswith("docs")
+            or full_path.startswith("openapi.json")
+        ):
             raise HTTPException(status_code=404, detail="Not Found")
         
         target_file = resolve_static_asset(STATIC_DIR, full_path)

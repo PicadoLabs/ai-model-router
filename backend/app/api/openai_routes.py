@@ -1,0 +1,557 @@
+import json
+import logging
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.analyzer.analyzer import analyze_request
+from app.api.routes import _publish_in_memory_traffic_event, db_model_to_meta
+from app.auth.rate_limiter import rate_limiter
+from app.auth.security import AuthContext, get_auth_context
+from app.budgets.manager import check_budget_threshold
+from app.config.settings import get_settings
+from app.fallback.circuit_breaker import circuit_breaker
+from app.fallback.handler import execute_with_fallback
+from app.models.schemas import ModelMetadata
+from app.observability.events import log_router_event
+from app.providers.registry import provider_registry
+from app.router.engine import route_request
+from app.storage.database import AsyncSessionLocal, get_db
+from app.storage.models import (
+    ModelRecord,
+    RequestRecord,
+    ResponseRecord,
+    RoutingDecisionRecord,
+    RoutingPolicyRecord,
+    RoutingRuleRecord,
+)
+
+logger = logging.getLogger("model_router.openai_routes")
+settings = get_settings()
+
+router = APIRouter(prefix="/v1", tags=["OpenAI Compatible"])
+
+POLICY_ALIASES: Dict[str, Optional[str]] = {
+    "auto": None,
+    "balanced": "balanced",
+    "cost-first": "lowest_cost",
+    "lowest_cost": "lowest_cost",
+    "cost_optimized": "lowest_cost",
+    "latency-first": "lowest_latency",
+    "lowest_latency": "lowest_latency",
+    "speed_optimized": "lowest_latency",
+    "quality-first": "highest_quality",
+    "highest_quality": "highest_quality",
+    "quality_first": "highest_quality",
+}
+
+
+class OpenAIChatMessage(BaseModel):
+    role: str
+    content: Union[str, List[Dict[str, Any]], None] = ""
+
+    model_config = ConfigDict(extra="allow")
+
+
+class OpenAIChatCompletionRequest(BaseModel):
+    model: Optional[str] = "auto"
+    messages: List[OpenAIChatMessage] = Field(..., min_length=1)
+    temperature: Optional[float] = 0.7
+    max_tokens: Optional[int] = None
+    stream: bool = False
+    user: Optional[str] = None
+
+    model_config = ConfigDict(extra="allow")
+
+
+def _extract_text_content(content: Union[str, List[Dict[str, Any]], None]) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    parts: List[str] = []
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "text":
+            text = item.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "\n".join(parts)
+
+
+def _extract_prompts(messages: List[OpenAIChatMessage]) -> Tuple[str, Optional[str]]:
+    system_parts: List[str] = []
+    conversation_parts: List[Tuple[str, str]] = []
+
+    for msg in messages:
+        role = msg.role.strip().lower()
+        text = _extract_text_content(msg.content).strip()
+        if not text:
+            continue
+        if role in ("system", "developer"):
+            system_parts.append(text)
+        else:
+            conversation_parts.append((role, text))
+
+    system_prompt = "\n\n".join(system_parts) if system_parts else None
+
+    if len(conversation_parts) == 1 and conversation_parts[0][0] == "user":
+        prompt = conversation_parts[0][1]
+    else:
+        prompt = "\n".join(f"{role}: {text}" for role, text in conversation_parts)
+
+    if not prompt.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="At least one non-system message with text content is required.",
+        )
+
+    return prompt, system_prompt
+
+
+def _resolve_model_and_policy(
+    requested_model: Optional[str],
+    active_models: List[ModelMetadata],
+) -> Tuple[Optional[str], str]:
+    default_policy = settings.DEFAULT_ROUTING_POLICY
+    if not requested_model or not requested_model.strip():
+        return None, default_policy
+
+    cleaned = requested_model.strip()
+    lowered = cleaned.lower()
+    if lowered in POLICY_ALIASES:
+        return None, POLICY_ALIASES[lowered] or default_policy
+
+    exact_match = next((m.id for m in active_models if m.id == cleaned), None)
+    if exact_match:
+        return exact_match, default_policy
+
+    # Unknown external model IDs (e.g. "gpt-4o") fall back to automatic routing
+    # so existing OpenAI SDK codebases work as a 1-line drop-in replacement.
+    return None, default_policy
+
+
+@router.get("/models")
+async def list_openai_models(
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    """OpenAI-compatible model listing endpoint (`GET /v1/models`)."""
+    res = await db.execute(
+        select(ModelRecord).filter_by(is_active=True).order_by(ModelRecord.id)
+    )
+    db_models = res.scalars().all()
+    now_ts = int(time.time())
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": m.id,
+                "object": "model",
+                "created": int(m.created_at.timestamp()) if m.created_at else now_ts,
+                "owned_by": m.provider,
+            }
+            for m in db_models
+        ],
+    }
+
+
+@router.post("/chat/completions")
+async def create_openai_chat_completion(
+    req: OpenAIChatCompletionRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    OpenAI-compatible drop-in chat completions endpoint (`POST /v1/chat/completions`).
+    Supports both non-streaming JSON responses and OpenAI SSE streaming (`stream=True`).
+    """
+    await rate_limiter.enforce_rate_limit(
+        identifier=auth.api_key_id or auth.workspace_id,
+        limit_rpm=auth.rate_limit_rpm,
+    )
+
+    prompt, system_prompt = _extract_prompts(req.messages)
+    temperature = req.temperature if req.temperature is not None else 0.7
+
+    t_start = time.perf_counter()
+    req_id = f"req_{uuid.uuid4().hex[:12]}"
+    completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created_ts = int(time.time())
+
+    # 1. Analyze Request
+    analysis = await analyze_request(prompt)
+
+    # 2. Fetch Active Models & Resolve Model / Policy
+    res_m = await db.execute(select(ModelRecord).filter_by(is_active=True))
+    db_models = res_m.scalars().all()
+    models = [db_model_to_meta(m) for m in db_models]
+
+    force_model, policy_name = _resolve_model_and_policy(req.model, models)
+    res_p = await db.execute(select(RoutingPolicyRecord).filter_by(id=policy_name))
+    policy = res_p.scalar_one_or_none()
+    weights = {
+        "quality_weight": policy.quality_weight if policy else 0.35,
+        "cost_weight": policy.cost_weight if policy else 0.25,
+        "speed_weight": policy.speed_weight if policy else 0.20,
+        "capability_weight": policy.capability_weight if policy else 0.15,
+        "reliability_weight": policy.reliability_weight if policy else 0.05,
+    }
+
+    # 3. Fetch Rules & Budget Check
+    res_r = await db.execute(select(RoutingRuleRecord).filter_by(is_enabled=True))
+    rules = res_r.scalars().all()
+    budget_pct, _ = await check_budget_threshold(db, 0.0)
+
+    # 4. Route Request
+    decision = route_request(
+        analysis=analysis,
+        available_models=models,
+        policy_weights=weights,
+        policy_name=policy_name,
+        rules=rules,
+        budget_percent=budget_pct,
+        request_id=req_id,
+    )
+
+    routing_latency_ms = (time.perf_counter() - t_start) * 1000.0
+
+    selected_model_id = force_model or decision.selected_model
+    target_meta = next((m for m in models if m.id == selected_model_id), None)
+    selected_provider_id = target_meta.provider if target_meta else decision.provider
+
+    if req.stream:
+        async def openai_stream_generator():
+            p_id = selected_provider_id
+            m_id = selected_model_id
+            is_fallback = False
+
+            if not circuit_breaker.is_available(p_id):
+                p_id = "mock"
+                m_id = "mock-balanced"
+                is_fallback = True
+
+            provider = provider_registry.get_provider(p_id)
+            if not provider:
+                provider = provider_registry.get_provider("mock")
+                p_id = "mock"
+                m_id = "mock-balanced"
+                is_fallback = True
+
+            full_content = ""
+            first_token_ms: Optional[float] = None
+            finish_reason = "stop"
+            status = "FALLBACK" if is_fallback else "SUCCESS"
+            t_stream_start = time.perf_counter()
+
+            # Initial OpenAI role delta chunk
+            role_chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created_ts,
+                "model": m_id,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": ""},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+            yield f"data: {json.dumps(role_chunk)}\n\n"
+
+            try:
+                async for chunk in provider.stream(
+                    prompt=prompt,
+                    model_id=m_id,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    max_tokens=req.max_tokens,
+                ):
+                    if first_token_ms is None:
+                        first_token_ms = (time.perf_counter() - t_stream_start) * 1000.0
+                    full_content += chunk
+                    delta_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": m_id,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": chunk},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(delta_chunk)}\n\n"
+            except Exception as exc:
+                logger.warning("Streaming error in /v1/chat/completions (%s): %s", m_id, exc)
+                finish_reason = "error"
+                status = "FAILED"
+
+            final_chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created_ts,
+                "model": m_id,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": finish_reason,
+                    }
+                ],
+            }
+            yield f"data: {json.dumps(final_chunk)}\n\n"
+            yield "data: [DONE]\n\n"
+
+            t_total_ms = (time.perf_counter() - t_start) * 1000.0
+            provider_latency_ms = (time.perf_counter() - t_stream_start) * 1000.0
+
+            async with AsyncSessionLocal() as stream_db:
+                in_tok = max(1, len(prompt) // 4)
+                out_tok = max(1, len(full_content) // 4) if full_content else 0
+                actual_meta = next((m for m in models if m.id == m_id), target_meta)
+                cost_in = actual_meta.cost_per_input_token if actual_meta else 0.0
+                cost_out = actual_meta.cost_per_output_token if actual_meta else 0.0
+                actual_cost = round((in_tok * cost_in) + (out_tok * cost_out), 6)
+
+                res_base = await stream_db.execute(
+                    select(ModelRecord).filter_by(id=settings.BASELINE_MODEL_ID)
+                )
+                base_m = res_base.scalar_one_or_none()
+                base_cost = (
+                    round(
+                        (in_tok * base_m.cost_per_input_token)
+                        + (out_tok * base_m.cost_per_output_token),
+                        6,
+                    )
+                    if base_m
+                    else 0.0
+                )
+                saved_cost = max(0.0, round(base_cost - actual_cost, 6))
+
+                await check_budget_threshold(stream_db, actual_cost)
+
+                req_record = RequestRecord(
+                    request_id=req_id,
+                    workspace_id=auth.workspace_id,
+                    api_key_id=auth.api_key_id,
+                    prompt=prompt,
+                    task_type=analysis.task_type.value,
+                    complexity=analysis.complexity,
+                    context_size=analysis.context_size,
+                    reasoning_required=analysis.reasoning_required,
+                    coding_required=analysis.coding_required,
+                    routing_policy=policy_name,
+                    selected_model=m_id,
+                    provider=p_id,
+                    status=status,
+                    fallback_used=is_fallback,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    total_tokens=in_tok + out_tok,
+                    estimated_cost=actual_cost,
+                    baseline_cost=base_cost,
+                    cost_saved=saved_cost,
+                    routing_latency_ms=round(routing_latency_ms, 2),
+                    provider_latency_ms=round(provider_latency_ms, 2),
+                    total_latency_ms=round(t_total_ms, 2),
+                    time_to_first_token_ms=round(first_token_ms, 2) if first_token_ms else 0.0,
+                )
+                stream_db.add(req_record)
+
+                decision_record = RoutingDecisionRecord(
+                    decision_id=decision.decision_id,
+                    request_id=req_id,
+                    selected_model=decision.selected_model,
+                    confidence=decision.confidence,
+                    reasons=decision.reasons,
+                    candidate_scores=[s.model_dump() for s in decision.candidate_scores],
+                    rejected_candidates=decision.rejected_candidates,
+                    policy_used=policy_name,
+                )
+                stream_db.add(decision_record)
+
+                resp_record = ResponseRecord(
+                    response_id=f"resp_{uuid.uuid4().hex[:12]}",
+                    request_id=req_id,
+                    model_id=m_id,
+                    provider=p_id,
+                    content=full_content,
+                    finish_reason=finish_reason,
+                    is_mock=(p_id == "mock"),
+                )
+                stream_db.add(resp_record)
+                await stream_db.commit()
+
+                _publish_in_memory_traffic_event(req_record)
+
+                log_router_event(
+                    event_name="openai_chat_completion_stream",
+                    request_id=req_id,
+                    model=m_id,
+                    provider=p_id,
+                    duration_ms=round(t_total_ms, 2),
+                    metadata={
+                        "tokens": in_tok + out_tok,
+                        "cost": actual_cost,
+                        "fallback": is_fallback,
+                        "workspace_id": auth.workspace_id,
+                    },
+                )
+
+        return StreamingResponse(
+            openai_stream_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Model-Router-Request-Id": req_id,
+            },
+        )
+
+    # 5. Non-Streaming Execution with Fallback & Retries
+    provider_resp, fallback_used, orig_model, fallback_reason = await execute_with_fallback(
+        prompt=prompt,
+        selected_model_id=selected_model_id,
+        selected_provider_id=selected_provider_id,
+        all_models=models,
+        system_prompt=system_prompt,
+        temperature=temperature,
+    )
+
+    total_latency_ms = (time.perf_counter() - t_start) * 1000.0
+    actual_model_id = provider_resp.model or selected_model_id
+    actual_provider_id = provider_resp.provider or selected_provider_id
+
+    # 6. Calculate Costs & Update Budget
+    actual_model_meta = next((m for m in models if m.id == actual_model_id), target_meta)
+    cost_in_rate = actual_model_meta.cost_per_input_token if actual_model_meta else 0.0
+    cost_out_rate = actual_model_meta.cost_per_output_token if actual_model_meta else 0.0
+    actual_cost = round(
+        (provider_resp.input_tokens * cost_in_rate)
+        + (provider_resp.output_tokens * cost_out_rate),
+        6,
+    )
+
+    res_base = await db.execute(
+        select(ModelRecord).filter_by(id=settings.BASELINE_MODEL_ID)
+    )
+    base_m = res_base.scalar_one_or_none()
+    base_cost = 0.0
+    if base_m:
+        base_cost = round(
+            (provider_resp.input_tokens * base_m.cost_per_input_token)
+            + (provider_resp.output_tokens * base_m.cost_per_output_token),
+            6,
+        )
+    saved_cost = max(0.0, round(base_cost - actual_cost, 6))
+
+    await check_budget_threshold(db, actual_cost)
+
+    # 7. Persist Request, Decision, and Response
+    req_record = RequestRecord(
+        request_id=req_id,
+        workspace_id=auth.workspace_id,
+        api_key_id=auth.api_key_id,
+        prompt=prompt,
+        task_type=analysis.task_type.value,
+        complexity=analysis.complexity,
+        context_size=analysis.context_size,
+        reasoning_required=analysis.reasoning_required,
+        coding_required=analysis.coding_required,
+        routing_policy=policy_name,
+        selected_model=actual_model_id,
+        provider=actual_provider_id,
+        status="FALLBACK" if fallback_used else ("FAILED" if provider_resp.error else "SUCCESS"),
+        fallback_used=fallback_used,
+        original_model=orig_model,
+        fallback_reason=fallback_reason,
+        input_tokens=provider_resp.input_tokens,
+        output_tokens=provider_resp.output_tokens,
+        total_tokens=provider_resp.total_tokens,
+        estimated_cost=actual_cost,
+        baseline_cost=base_cost,
+        cost_saved=saved_cost,
+        routing_latency_ms=round(routing_latency_ms, 2),
+        provider_latency_ms=round(provider_resp.provider_latency_ms, 2),
+        total_latency_ms=round(total_latency_ms, 2),
+        time_to_first_token_ms=provider_resp.time_to_first_token_ms,
+    )
+    db.add(req_record)
+
+    decision_record = RoutingDecisionRecord(
+        decision_id=decision.decision_id,
+        request_id=req_id,
+        selected_model=decision.selected_model,
+        confidence=decision.confidence,
+        reasons=decision.reasons,
+        candidate_scores=[s.model_dump() for s in decision.candidate_scores],
+        rejected_candidates=decision.rejected_candidates,
+        policy_used=policy_name,
+    )
+    db.add(decision_record)
+
+    resp_record = ResponseRecord(
+        response_id=f"resp_{uuid.uuid4().hex[:12]}",
+        request_id=req_id,
+        model_id=actual_model_id,
+        provider=actual_provider_id,
+        content=provider_resp.content,
+        finish_reason=provider_resp.finish_reason,
+        is_mock=provider_resp.is_mock,
+    )
+    db.add(resp_record)
+    await db.commit()
+
+    _publish_in_memory_traffic_event(req_record)
+
+    log_router_event(
+        event_name="openai_chat_completion",
+        request_id=req_id,
+        model=actual_model_id,
+        provider=actual_provider_id,
+        duration_ms=round(total_latency_ms, 2),
+        metadata={
+            "tokens": provider_resp.total_tokens,
+            "cost": actual_cost,
+            "fallback": fallback_used,
+            "workspace_id": auth.workspace_id,
+        },
+    )
+
+    payload = {
+        "id": completion_id,
+        "object": "chat.completion",
+        "created": created_ts,
+        "model": actual_model_id,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": provider_resp.content,
+                },
+                "finish_reason": provider_resp.finish_reason or "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": provider_resp.input_tokens,
+            "completion_tokens": provider_resp.output_tokens,
+            "total_tokens": provider_resp.total_tokens,
+        },
+    }
+    return JSONResponse(
+        content=payload,
+        headers={
+            "X-Model-Router-Request-Id": req_id,
+            "X-Model-Router-Model": actual_model_id,
+        },
+    )
