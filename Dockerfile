@@ -9,7 +9,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # Stage 2: Python Backend Runtime
-FROM python:3.11-slim
+FROM python:3.15-slim
 WORKDIR /app
 
 # Set environment variables
