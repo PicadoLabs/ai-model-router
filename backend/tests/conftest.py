@@ -1,3 +1,16 @@
+import atexit
+import os
+import shutil
+import tempfile
+
+# Point pytest at an isolated temporary SQLite database before any app module
+# initializes settings or the SQLAlchemy engine, preventing test cleanup from
+# touching a developer's local model_router.db.
+_TEST_DB_DIR = tempfile.mkdtemp(prefix="model_router_test_")
+_TEST_DB_PATH = os.path.join(_TEST_DB_DIR, "test_model_router.db")
+os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_TEST_DB_PATH}"
+atexit.register(shutil.rmtree, _TEST_DB_DIR, True)
+
 import pytest
 from app.config.settings import get_settings
 from app.fallback.circuit_breaker import circuit_breaker

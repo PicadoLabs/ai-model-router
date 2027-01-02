@@ -20,6 +20,7 @@ from app.api.openai_routes import router as openai_router, drain_background_task
 
 import logging
 from app.storage.redis_client import init_redis, close_redis
+from app.router.thompson_sampling import thompson_bandit
 
 logger = logging.getLogger("model_router.server")
 settings = get_settings()
@@ -29,6 +30,13 @@ settings = get_settings()
 async def lifespan(app: FastAPI):
     # Initialize SQLite database and seed defaults
     await init_db()
+    # Hydrate Thompson Sampling Bayesian posteriors from database
+    try:
+        async with AsyncSessionLocal() as session:
+            hydrated_count = await thompson_bandit.hydrate(session)
+            logger.info(f"Hydrated {hydrated_count} Thompson Sampling posterior(s) from database")
+    except Exception as e:
+        logger.warning(f"Failed to hydrate Thompson Sampling posteriors during startup: {e}")
     # Initialize Redis Pub/Sub client if configured (falls back gracefully if unavailable)
     try:
         await init_redis()
