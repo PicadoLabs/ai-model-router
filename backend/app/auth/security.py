@@ -28,6 +28,7 @@ class AuthContext(BaseModel):
     key_name: Optional[str] = None
     key_prefix: Optional[str] = None
     is_authenticated: bool = False
+    is_admin: bool = False
     rate_limit_rpm: int = 120
     rate_limit_tpm: int = 200000
 
@@ -44,8 +45,8 @@ def generate_api_key(prefix: str = "mr_live_") -> Tuple[str, str, str]:
     Generates a cryptographically secure API key.
     Returns: (raw_key, key_hash, key_prefix)
     """
-    random_secret = secrets.token_hex(24)
-    raw_key = f"{prefix}{random_secret}"
+    random_hex = secrets.token_hex(24)
+    raw_key = f"{prefix}{random_hex}"
     key_hash = hash_api_key(raw_key)
     key_prefix = f"{raw_key[:12]}..."
     return raw_key, key_hash, key_prefix
@@ -134,6 +135,7 @@ async def get_auth_context(
             key_name=api_key.name,
             key_prefix=api_key.key_prefix,
             is_authenticated=True,
+            is_admin=bool(getattr(api_key, "is_admin", False)),
             rate_limit_rpm=rpm,
             rate_limit_tpm=tpm,
         )
@@ -172,9 +174,9 @@ def is_admin_context(auth: AuthContext) -> bool:
     """
     Returns True when the caller has administrative privileges:
     - Unauthenticated local development mode (AUTH_REQUIRED=False), or
-    - Authenticated with an API key belonging to the primary 'default' workspace.
+    - Authenticated with an API key explicitly granted `is_admin=True`.
     """
-    return (not auth.is_authenticated) or auth.workspace_id == "default"
+    return (not auth.is_authenticated) or auth.is_admin
 
 
 def require_admin_access(auth: AuthContext) -> None:

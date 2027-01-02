@@ -60,8 +60,8 @@ export const SettingsPage: React.FC = () => {
     try {
       const [b, ws, keys] = await Promise.all([
         fetchApi<any>('/api/budgets').catch(() => null),
-        fetchApi<Workspace[]>('/api/auth/workspaces').catch(() => []),
-        fetchApi<ApiKeyItem[]>('/api/auth/workspaces/default/keys').catch(() => []),
+        fetchApi<Workspace[]>('/api/workspaces').catch(() => []),
+        fetchApi<ApiKeyItem[]>('/api/keys?workspace_id=default').catch(() => []),
       ]);
       setBudget(b);
       setWorkspaces(ws);
@@ -80,9 +80,9 @@ export const SettingsPage: React.FC = () => {
     if (!newKeyName.trim()) return;
     setLoading(true);
     try {
-      const res = await fetchApi<any>(`/api/auth/workspaces/${selectedWorkspace}/keys`, {
+      const res = await fetchApi<any>('/api/keys', {
         method: 'POST',
-        body: JSON.stringify({ name: newKeyName, rate_limit_rpm: 60 }),
+        body: JSON.stringify({ name: newKeyName, workspace_id: selectedWorkspace }),
       });
       setCreatedKeyData({ key: res.key, name: res.name });
       setNewKeyName('');
@@ -146,7 +146,7 @@ export const SettingsPage: React.FC = () => {
           </h3>
         </div>
         <p className="text-xs text-text-muted">
-          When <code>AUTH_REQUIRED=true</code>, enter an administrator API key (provisioned via <code>modelrouter create-admin-key</code>) to authenticate dashboard management requests.
+          When <code>AUTH_REQUIRED=true</code>, enter an administrator API key (provisioned via <code>modelrouter create-admin-key</code>) to authenticate dashboard management requests. Keys are kept in memory for this tab only. For remote deployments, always serve the dashboard and API over HTTPS (e.g. via a TLS-terminating reverse proxy) so the <code>X-API-Key</code> header is encrypted in transit.
         </p>
         <div className="flex flex-col sm:flex-row gap-2">
           <input

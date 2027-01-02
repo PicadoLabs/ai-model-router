@@ -2,6 +2,15 @@
 // Keep user-entered admin API keys in memory only (never embed via VITE_* or persist in localStorage)
 let storedApiKey: string = '';
 
+// Clean up any legacy key that may have been persisted in localStorage by an earlier build
+try {
+  if (typeof window !== 'undefined') {
+    window.localStorage.removeItem('model_router_api_key');
+  }
+} catch {
+  // Ignore storage access errors in restricted environments
+}
+
 export function getApiUrl(endpoint: string): string {
   return endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint}`;
 }

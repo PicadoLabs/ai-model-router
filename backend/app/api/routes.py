@@ -146,6 +146,7 @@ class ApiKeyCreateRequest(BaseModel):
     workspace_id: Optional[str] = None
     rate_limit_rpm: Optional[int] = Field(None, gt=0)
     rate_limit_tpm: Optional[int] = Field(None, gt=0)
+    is_admin: bool = False
 
 
 # Helper to convert DB model record to Pydantic ModelMetadata
@@ -1214,6 +1215,7 @@ async def list_api_keys(
             "workspace_id": k.workspace_id,
             "rate_limit_rpm": k.rate_limit_rpm,
             "rate_limit_tpm": k.rate_limit_tpm,
+            "is_admin": bool(getattr(k, "is_admin", False)),
             "is_active": k.is_active,
             "created_at": k.created_at.isoformat() if k.created_at else None,
             "last_used_at": k.last_used_at.isoformat() if k.last_used_at else None,
@@ -1229,16 +1231,8 @@ async def create_api_key(
     auth: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
+    require_admin_access(auth)
     target_workspace_id = req.workspace_id or auth.workspace_id
-    require_workspace_access(auth, target_workspace_id)
-
-    if not is_admin_context(auth) and (
-        req.rate_limit_rpm is not None or req.rate_limit_tpm is not None
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="Only administrators can configure custom per-key rate limits.",
-        )
 
     # Verify workspace exists
     ws_res = await db.execute(select(WorkspaceRecord).filter_by(id=target_workspace_id))
@@ -1255,6 +1249,7 @@ async def create_api_key(
         workspace_id=target_workspace_id,
         rate_limit_rpm=req.rate_limit_rpm,
         rate_limit_tpm=req.rate_limit_tpm,
+        is_admin=req.is_admin,
         is_active=True,
     )
     db.add(record)
@@ -1266,6 +1261,7 @@ async def create_api_key(
         "key": raw_key,  # Returned only once upon creation
         "key_prefix": record.key_prefix,
         "workspace_id": record.workspace_id,
+        "is_admin": record.is_admin,
         "rate_limit_rpm": record.rate_limit_rpm,
         "created_at": record.created_at.isoformat() if record.created_at else None,
     }
@@ -1277,11 +1273,11 @@ async def revoke_api_key(
     auth: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
+    require_admin_access(auth)
     res = await db.execute(select(ApiKeyRecord).filter_by(id=key_id))
     key = res.scalar_one_or_none()
     if not key:
         raise HTTPException(status_code=404, detail="API key not found")
-    require_workspace_access(auth, key.workspace_id)
     key.is_active = False
     await db.commit()
     return {"status": "revoked", "id": key_id}

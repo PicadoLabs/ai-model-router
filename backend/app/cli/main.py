@@ -441,10 +441,10 @@ def benchmark(
 @app.command(name="create-admin-key")
 def create_admin_key(
     name: str = typer.Option("Bootstrap Admin Key", "--name", "-n", help="Human-readable name for the API key"),
-    workspace: str = typer.Option("default", "--workspace", "-w", help="Workspace ID to bind the key to (default is admin)"),
+    workspace: str = typer.Option("default", "--workspace", "-w", help="Workspace ID to bind the admin key to"),
     json_output: bool = typer.Option(False, "--json", "-j", help="Output raw JSON instead of formatted panel"),
 ):
-    """Provision an API key locally (e.g. bootstrap first admin key when AUTH_REQUIRED=True)."""
+    """Provision an administrator API key locally (e.g. bootstrap first admin key when AUTH_REQUIRED=True)."""
     import uuid
     from sqlalchemy import select
     from app.auth.security import generate_api_key
@@ -467,29 +467,32 @@ def create_admin_key(
                 key_prefix=key_prefix,
                 name=name,
                 workspace_id=workspace,
+                is_admin=True,
                 is_active=True,
             )
             session.add(record)
             await session.commit()
 
-            data = {
+            payload = {
                 "id": record.id,
                 "name": record.name,
                 "workspace_id": record.workspace_id,
+                "is_admin": record.is_admin,
                 "key_prefix": record.key_prefix,
                 "key": raw_key,
             }
 
-            def _render() -> None:
+            if json_output:
+                sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+            else:
                 console.print(Panel.fit(
-                    f"[bold cyan]ID:[/bold cyan] {data['id']}\n"
-                    f"[bold cyan]Workspace:[/bold cyan] {data['workspace_id']}\n"
-                    f"[bold green]API Key (save now — shown once):[/bold green]\n{data['key']}",
-                    title="API KEY PROVISIONED",
+                    f"[bold cyan]ID:[/bold cyan] {payload['id']}\n"
+                    f"[bold cyan]Workspace:[/bold cyan] {payload['workspace_id']}\n"
+                    f"[bold cyan]Role:[/bold cyan] Administrator\n"
+                    f"[bold green]API Key (save now — shown once):[/bold green]\n{payload['key']}",
+                    title="ADMIN API KEY PROVISIONED",
                     border_style="green",
                 ))
-
-            _render_output(json_output, data, _render)
 
     asyncio.run(_provision())
 

@@ -62,6 +62,14 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if settings.DATABASE_URL.startswith("sqlite"):
+            from sqlalchemy import text
+            cols_res = await conn.execute(text("PRAGMA table_info(api_keys)"))
+            col_names = {row[1] for row in cols_res.fetchall()}
+            if col_names and "is_admin" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE api_keys ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0")
+                )
     
     # Populate initial seed data if empty
     async with AsyncSessionLocal() as session:
@@ -512,6 +520,7 @@ async def init_db():
                         workspace_id="default",
                         rate_limit_rpm=settings.DEFAULT_RATE_LIMIT_RPM,
                         rate_limit_tpm=settings.DEFAULT_RATE_LIMIT_TPM,
+                        is_admin=True,
                         is_active=True,
                     )
                 )

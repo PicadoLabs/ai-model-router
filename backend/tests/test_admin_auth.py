@@ -25,7 +25,12 @@ def enforce_auth():
         settings.AUTH_REQUIRED = original
 
 
-async def _seed_workspace_and_key(workspace_id: str, key_name: str):
+async def _seed_workspace_and_key(
+    workspace_id: str,
+    key_name: str,
+    *,
+    is_admin: bool = False,
+):
     raw_key, key_hash, key_prefix = generate_api_key()
     key_id = f"key_{uuid.uuid4().hex[:8]}"
     async with AsyncSessionLocal() as session:
@@ -45,6 +50,7 @@ async def _seed_workspace_and_key(workspace_id: str, key_name: str):
                 key_prefix=key_prefix,
                 name=key_name,
                 workspace_id=workspace_id,
+                is_admin=is_admin,
                 is_active=True,
             )
         )
@@ -113,14 +119,12 @@ async def test_tenant_isolation_on_keys_workspaces_and_rules(enforce_auth):
             await client.post("/api/keys", json={"name": "master", "workspace_id": "default"}, headers=headers_a)
         ).status_code == 403
 
-        # 4. Tenant A can create and revoke a key in its own workspace
+        # 4. Non-admin tenant cannot mint new keys or revoke keys (admin-only to prevent rate-limit bypass)
         res_own_create = await client.post("/api/keys", json={"name": "own-key"}, headers=headers_a)
-        assert res_own_create.status_code == 200
-        own_key_data = res_own_create.json()
-        assert own_key_data["workspace_id"] == ws_a
+        assert res_own_create.status_code == 403
 
-        res_own_revoke = await client.delete(f"/api/keys/{own_key_data['id']}", headers=headers_a)
-        assert res_own_revoke.status_code == 200
+        res_own_revoke = await client.delete(f"/api/keys/{key_a_id}", headers=headers_a)
+        assert res_own_revoke.status_code == 403
 
         # 5. Tenant A cannot revoke Tenant B's key
         res_cross_revoke = await client.delete(f"/api/keys/{key_b_id}", headers=headers_a)
@@ -152,8 +156,38 @@ async def test_tenant_isolation_on_keys_workspaces_and_rules(enforce_auth):
 
 
 @pytest.mark.asyncio
-async def test_admin_workspace_key_has_full_management_access(enforce_auth):
-    _admin_key_id, admin_key = await _seed_workspace_and_key("default", "Admin Master Key")
+async def test_default_workspace_non_admin_key_has_no_admin_privileges(enforce_auth):
+    _key_id, default_app_key = await _seed_workspace_and_key(
+        "default", "Default Workspace App Key", is_admin=False
+    )
+    headers = {"X-API-Key": default_app_key}
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Non-admin key in 'default' workspace must NOT get admin privileges (CWE-269)
+        assert (await client.post("/api/keys", json={"name": "escalated"}, headers=headers)).status_code == 403
+        assert (await client.post("/api/workspaces", json={"name": "unauth-ws"}, headers=headers)).status_code == 403
+        assert (
+            await client.post(
+                "/api/rules",
+                json={
+                    "name": "Unauthorized",
+                    "condition_field": "task_type",
+                    "condition_operator": "==",
+                    "condition_value": "CODING",
+                    "action_type": "FORCE_TIER",
+                    "action_target": "FAST",
+                },
+                headers=headers,
+            )
+        ).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_key_has_full_management_access_and_defaults_new_keys_non_admin(enforce_auth):
+    _admin_key_id, admin_key = await _seed_workspace_and_key(
+        "default", "Admin Master Key", is_admin=True
+    )
     headers = {"Authorization": f"Bearer {admin_key}"}
     transport = ASGITransport(app=app)
 
@@ -164,7 +198,15 @@ async def test_admin_workspace_key_has_full_management_access(enforce_auth):
         assert res_ws.status_code == 200
         assert (await client.put(f"/api/workspaces/{ws_id}", json={"rate_limit_rpm": 240}, headers=headers)).status_code == 200
 
-        # API Key CRUD across workspaces
+        # API Key CRUD across workspaces; omitting is_admin creates a non-admin key by default
+        res_app_key = await client.post("/api/keys", json={"name": "Default App Key"}, headers=headers)
+        assert res_app_key.status_code == 200
+        assert res_app_key.json()["is_admin"] is False
+        app_key_raw = res_app_key.json()["key"]
+        assert (
+            await client.post("/api/workspaces", json={"name": "should-fail"}, headers={"X-API-Key": app_key_raw})
+        ).status_code == 403
+
         res_key = await client.post("/api/keys", json={"name": "Managed Key", "workspace_id": ws_id}, headers=headers)
         assert res_key.status_code == 200
         managed_key_id = res_key.json()["id"]
@@ -284,5 +326,6 @@ def test_cli_create_admin_key_bootstraps_first_admin(enforce_auth):
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
     assert data["workspace_id"] == "default"
+    assert data["is_admin"] is True
     assert data["key"].startswith("mr_live_")
 
