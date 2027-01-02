@@ -16,7 +16,7 @@ import {
   Activity,
   Lock
 } from 'lucide-react';
-import { fetchApi, getApiUrl } from '../lib/api';
+import { fetchApi, getApiUrl, getStoredApiKey, setStoredApiKey } from '../lib/api';
 import { useTheme } from '../ThemeContext';
 import { Workspace, ApiKeyItem } from '../types';
 
@@ -38,13 +38,30 @@ export const SettingsPage: React.FC = () => {
   const [createdKeyData, setCreatedKeyData] = useState<{ key: string; name: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [dashboardApiKey, setDashboardApiKey] = useState<string>(() => getStoredApiKey());
+  const [dashboardKeySaved, setDashboardKeySaved] = useState(false);
+  const [dashboardKeyError, setDashboardKeyError] = useState<string | null>(null);
+
+  const handleSaveDashboardKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = setStoredApiKey(dashboardApiKey);
+    if (!ok) {
+      setDashboardKeySaved(false);
+      setDashboardKeyError('Unable to save API key to browser storage.');
+      return;
+    }
+    setDashboardKeyError(null);
+    setDashboardKeySaved(true);
+    setTimeout(() => setDashboardKeySaved(false), 2000);
+    loadData();
+  };
 
   const loadData = async () => {
     try {
       const [b, ws, keys] = await Promise.all([
         fetchApi<any>('/api/budgets').catch(() => null),
-        fetchApi<Workspace[]>('/api/auth/workspaces').catch(() => []),
-        fetchApi<ApiKeyItem[]>('/api/auth/workspaces/default/keys').catch(() => []),
+        fetchApi<Workspace[]>('/api/workspaces').catch(() => []),
+        fetchApi<ApiKeyItem[]>('/api/keys?workspace_id=default').catch(() => []),
       ]);
       setBudget(b);
       setWorkspaces(ws);
@@ -63,9 +80,9 @@ export const SettingsPage: React.FC = () => {
     if (!newKeyName.trim()) return;
     setLoading(true);
     try {
-      const res = await fetchApi<any>(`/api/auth/workspaces/${selectedWorkspace}/keys`, {
+      const res = await fetchApi<any>('/api/keys', {
         method: 'POST',
-        body: JSON.stringify({ name: newKeyName, rate_limit_rpm: 60 }),
+        body: JSON.stringify({ name: newKeyName, workspace_id: selectedWorkspace }),
       });
       setCreatedKeyData({ key: res.key, name: res.name });
       setNewKeyName('');
@@ -116,6 +133,40 @@ export const SettingsPage: React.FC = () => {
           {theme === 'dark' ? 'LIGHT THEME' : 'DARK THEME'}
         </button>
       </div>
+
+      {/* Dashboard Admin Credential (used when AUTH_REQUIRED=True) */}
+      <form
+        onSubmit={handleSaveDashboardKey}
+        className="rounded-2xl glass-panel p-5 space-y-3 border border-border-subtle shadow-lg"
+      >
+        <div className="flex items-center gap-2">
+          <Lock className="w-4 h-4 text-accent-primary" />
+          <h3 className="text-xs font-bold text-text-primary uppercase tracking-wider">
+            Dashboard API Key (Admin Credentials)
+          </h3>
+        </div>
+        <p className="text-xs text-text-muted">
+          When <code>AUTH_REQUIRED=true</code>, enter an administrator API key (provisioned via <code>modelrouter create-admin-key</code>) to authenticate dashboard management requests. Keys are kept in memory for this tab only. For remote deployments, always serve the dashboard and API over HTTPS (e.g. via a TLS-terminating reverse proxy) so the <code>X-API-Key</code> header is encrypted in transit.
+        </p>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="password"
+            value={dashboardApiKey}
+            onChange={(e) => setDashboardApiKey(e.target.value)}
+            placeholder="mr_live_..."
+            className="flex-1 px-3 py-2 rounded-lg bg-bg-primary border border-border-subtle text-xs text-text-primary focus:outline-none focus:border-accent-primary"
+          />
+          <button
+            type="submit"
+            className="px-4 py-2 rounded-lg bg-accent-primary text-bg-primary font-bold text-xs hover:brightness-110 transition-all cursor-pointer"
+          >
+            {dashboardKeySaved ? 'SAVED' : 'SAVE KEY'}
+          </button>
+        </div>
+        {dashboardKeyError && (
+          <p className="text-xs text-red-400">{dashboardKeyError}</p>
+        )}
+      </form>
 
       {/* 1. API Keys & Workspace Management */}
       <div className="rounded-2xl glass-panel p-6 space-y-5 border border-border-subtle shadow-lg">

@@ -438,6 +438,65 @@ def benchmark(
     asyncio.run(_run_benchmark())
 
 
+@app.command(name="create-admin-key")
+def create_admin_key(
+    name: str = typer.Option("Bootstrap Admin Key", "--name", "-n", help="Human-readable name for the API key"),
+    workspace: str = typer.Option("default", "--workspace", "-w", help="Workspace ID to bind the admin key to"),
+    json_output: bool = typer.Option(False, "--json", "-j", help="Output raw JSON instead of formatted panel"),
+):
+    """Provision an administrator API key locally (e.g. bootstrap first admin key when AUTH_REQUIRED=True)."""
+    import uuid
+    from sqlalchemy import select
+    from app.auth.security import generate_api_key
+    from app.storage.database import AsyncSessionLocal, init_db
+    from app.storage.models import ApiKeyRecord, WorkspaceRecord
+
+    async def _provision():
+        await init_db()
+        async with AsyncSessionLocal() as session:
+            ws_res = await session.execute(select(WorkspaceRecord).filter_by(id=workspace))
+            if not ws_res.scalar_one_or_none():
+                console.print(f"[bold red]Workspace '{workspace}' not found.[/bold red]")
+                raise typer.Exit(code=1)
+
+            raw_key, key_hash, key_prefix = generate_api_key()
+            key_id = f"key_{uuid.uuid4().hex[:8]}"
+            record = ApiKeyRecord(
+                id=key_id,
+                key_hash=key_hash,
+                key_prefix=key_prefix,
+                name=name,
+                workspace_id=workspace,
+                is_admin=True,
+                is_active=True,
+            )
+            session.add(record)
+            await session.commit()
+
+            metadata = {
+                "id": record.id,
+                "name": record.name,
+                "workspace_id": record.workspace_id,
+                "is_admin": record.is_admin,
+                "key_prefix": record.key_prefix,
+            }
+
+            if json_output:
+                sys.stdout.write(json.dumps({**metadata, "key": raw_key}, indent=2) + "\n")
+            else:
+                console.print(Panel.fit(
+                    f"[bold cyan]ID:[/bold cyan] {metadata['id']}\n"
+                    f"[bold cyan]Workspace:[/bold cyan] {metadata['workspace_id']}\n"
+                    f"[bold cyan]Role:[/bold cyan] Administrator\n"
+                    f"[bold cyan]Prefix:[/bold cyan] {metadata['key_prefix']}",
+                    title="ADMIN API KEY PROVISIONED",
+                    border_style="green",
+                ))
+                sys.stdout.write(f"API Key (save now — shown once): {raw_key}\n")
+
+    asyncio.run(_provision())
+
+
 @app.command()
 def ui(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host address to bind the web server"),

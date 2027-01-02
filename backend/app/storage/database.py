@@ -62,6 +62,14 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if settings.DATABASE_URL.startswith("sqlite"):
+            from sqlalchemy import text
+            cols_res = await conn.execute(text("PRAGMA table_info(api_keys)"))
+            col_names = {row[1] for row in cols_res.fetchall()}
+            if col_names and "is_admin" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE api_keys ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0")
+                )
     
     # Populate initial seed data if empty
     async with AsyncSessionLocal() as session:
@@ -493,24 +501,32 @@ async def init_db():
 
         # Seed the known demo key only in unauthenticated local development.
         # Never materialize a predictable master credential in production or
-        # any deployment that explicitly enables authentication.
+        # any deployment that explicitly enables authentication; if a previously
+        # seeded dev key exists when auth is enabled or outside development,
+        # deactivate it so the public key cannot grant administrator access.
         res_k = await session.execute(select(ApiKeyRecord))
         keys = res_k.scalars().all()
-        if not keys and settings.APP_ENV == "development" and not settings.AUTH_REQUIRED:
-            import hashlib
-            dev_key = "mr_live_dev_master_key_12345"
-            dev_hash = hashlib.sha256(dev_key.encode("utf-8")).hexdigest()
-            session.add(
-                ApiKeyRecord(
-                    id="key_dev_default",
-                    key_hash=dev_hash,
-                    key_prefix="mr_live_dev_...",
-                    name="Default Development Key",
-                    workspace_id="default",
-                    rate_limit_rpm=settings.DEFAULT_RATE_LIMIT_RPM,
-                    rate_limit_tpm=settings.DEFAULT_RATE_LIMIT_TPM,
-                    is_active=True,
+        if settings.APP_ENV == "development" and not settings.AUTH_REQUIRED:
+            if not keys:
+                import hashlib
+                dev_key = "mr_live_dev_master_key_12345"
+                dev_hash = hashlib.sha256(dev_key.encode("utf-8")).hexdigest()
+                session.add(
+                    ApiKeyRecord(
+                        id="key_dev_default",
+                        key_hash=dev_hash,
+                        key_prefix="mr_live_dev_...",
+                        name="Default Development Key",
+                        workspace_id="default",
+                        rate_limit_rpm=settings.DEFAULT_RATE_LIMIT_RPM,
+                        rate_limit_tpm=settings.DEFAULT_RATE_LIMIT_TPM,
+                        is_admin=True,
+                        is_active=True,
+                    )
                 )
-            )
+        else:
+            for existing_key in keys:
+                if existing_key.id == "key_dev_default" and existing_key.is_active:
+                    existing_key.is_active = False
 
         await session.commit()

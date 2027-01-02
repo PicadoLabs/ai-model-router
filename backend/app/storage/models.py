@@ -113,6 +113,7 @@ class ApiKeyRecord(Base):
     workspace_id = Column(String(100), ForeignKey("workspaces.id"), nullable=False, default="default")
     rate_limit_rpm = Column(Integer, nullable=True)
     rate_limit_tpm = Column(Integer, nullable=True)
+    is_admin = Column(Boolean, default=False, nullable=False)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     last_used_at = Column(DateTime, nullable=True)
