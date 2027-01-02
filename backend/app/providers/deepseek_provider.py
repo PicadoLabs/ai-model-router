@@ -1,7 +1,8 @@
 import time
 import httpx
-from typing import AsyncGenerator, Dict, Any, Optional
-from app.providers.base import ModelProvider
+from typing import AsyncGenerator, Dict, Any, List, Optional
+from app.providers.base import ModelProvider, StreamEvent, build_chat_messages
+from app.providers.streaming import iter_openai_compatible_stream_events
 from app.models.schemas import ProviderResponse
 from app.config.settings import get_settings
 
@@ -29,6 +30,7 @@ class DeepSeekProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> ProviderResponse:
         if not self.api_key:
             return ProviderResponse(
@@ -45,14 +47,11 @@ class DeepSeekProvider(ModelProvider):
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        chat_messages = build_chat_messages(prompt, system_prompt, messages)
 
         payload: Dict[str, Any] = {
             "model": model_id,
-            "messages": messages,
+            "messages": chat_messages,
             "temperature": temperature,
         }
         if max_tokens:
@@ -98,6 +97,7 @@ class DeepSeekProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         if not self.api_key:
             yield "[DeepSeek Error: API key not configured]"
@@ -105,14 +105,11 @@ class DeepSeekProvider(ModelProvider):
 
         endpoint = f"{self.base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        chat_messages = build_chat_messages(prompt, system_prompt, messages)
 
         payload = {
             "model": model_id,
-            "messages": messages,
+            "messages": chat_messages,
             "temperature": temperature,
             "stream": True,
         }
@@ -134,6 +131,40 @@ class DeepSeekProvider(ModelProvider):
                                 yield delta
         except Exception as exc:
             yield f"\n[DeepSeek Streaming Error: {str(exc)}]"
+
+    async def stream_events(
+        self,
+        prompt: str,
+        model_id: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        if not self.api_key:
+            yield StreamEvent(error="DEEPSEEK_API_KEY not configured in environment.")
+            return
+
+        endpoint = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        chat_messages = build_chat_messages(prompt, system_prompt, messages)
+
+        payload: Dict[str, Any] = {
+            "model": model_id,
+            "messages": chat_messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        async for event in iter_openai_compatible_stream_events(
+            endpoint=endpoint,
+            headers=headers,
+            payload=payload,
+            provider_label="DeepSeek",
+        ):
+            yield event
 
     async def check_health(self) -> Dict[str, Any]:
         if not self.api_key:

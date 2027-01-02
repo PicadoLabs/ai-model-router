@@ -1,7 +1,8 @@
 ﻿import time
 import httpx
-from typing import AsyncGenerator, Dict, Any, Optional
-from app.providers.base import ModelProvider
+from typing import AsyncGenerator, Dict, Any, List, Optional
+from app.providers.base import ModelProvider, StreamEvent, build_chat_messages
+from app.providers.streaming import iter_openai_compatible_stream_events
 from app.models.schemas import ProviderResponse
 from app.config.settings import get_settings
 
@@ -25,6 +26,7 @@ class OpenAIProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> ProviderResponse:
         if not self.api_key:
             return ProviderResponse(
@@ -41,14 +43,11 @@ class OpenAIProvider(ModelProvider):
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        chat_messages = build_chat_messages(prompt, system_prompt, messages)
 
         payload: Dict[str, Any] = {
             "model": model_id,
-            "messages": messages,
+            "messages": chat_messages,
             "temperature": temperature,
         }
         if max_tokens:
@@ -94,6 +93,7 @@ class OpenAIProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         if not self.api_key:
             yield "[OpenAI Error: API key not configured]"
@@ -101,17 +101,16 @@ class OpenAIProvider(ModelProvider):
 
         endpoint = f"{self.base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        chat_messages = build_chat_messages(prompt, system_prompt, messages)
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model_id,
-            "messages": messages,
+            "messages": chat_messages,
             "temperature": temperature,
             "stream": True,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         try:
             async with httpx.AsyncClient(timeout=settings.PROVIDER_TIMEOUT_SECONDS) as client:
@@ -128,6 +127,40 @@ class OpenAIProvider(ModelProvider):
                                 yield delta
         except Exception as exc:
             yield f"\n[OpenAI Streaming Error: {str(exc)}]"
+
+    async def stream_events(
+        self,
+        prompt: str,
+        model_id: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        if not self.api_key:
+            yield StreamEvent(error="OPENAI_API_KEY not configured in environment.")
+            return
+
+        endpoint = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        chat_messages = build_chat_messages(prompt, system_prompt, messages)
+
+        payload: Dict[str, Any] = {
+            "model": model_id,
+            "messages": chat_messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        async for event in iter_openai_compatible_stream_events(
+            endpoint=endpoint,
+            headers=headers,
+            payload=payload,
+            provider_label="OpenAI",
+        ):
+            yield event
 
     async def check_health(self) -> Dict[str, Any]:
         if not self.api_key:
@@ -151,6 +184,7 @@ class AnthropicProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> ProviderResponse:
         if not self.api_key:
             return ProviderResponse(
@@ -168,14 +202,27 @@ class AnthropicProvider(ModelProvider):
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
+        sys_parts: List[str] = [system_prompt] if system_prompt else []
+        anthropic_messages: List[Dict[str, str]] = []
+        if messages:
+            sys_parts = []
+            for m in messages:
+                role = m["role"].strip().lower()
+                if role in ("system", "developer"):
+                    sys_parts.append(m["content"])
+                else:
+                    anthropic_messages.append({"role": role, "content": m["content"]})
+        if not anthropic_messages:
+            anthropic_messages = [{"role": "user", "content": prompt}]
+
         payload: Dict[str, Any] = {
             "model": model_id,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": anthropic_messages,
             "max_tokens": max_tokens or 2048,
             "temperature": temperature,
         }
-        if system_prompt:
-            payload["system"] = system_prompt
+        if sys_parts:
+            payload["system"] = "\n\n".join(sys_parts)
 
         start_time = time.perf_counter()
         try:
@@ -217,13 +264,33 @@ class AnthropicProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
-        resp = await self.generate(prompt, model_id, system_prompt, temperature, max_tokens)
+        resp = await self.generate(prompt, model_id, system_prompt, temperature, max_tokens, messages=messages)
         if resp.error:
             yield f"[{resp.error}]"
             return
         for word in resp.content.split(" "):
             yield word + " "
+
+    async def stream_events(
+        self,
+        prompt: str,
+        model_id: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        resp = await self.generate(prompt, model_id, system_prompt, temperature, max_tokens, messages=messages)
+        if resp.error:
+            yield StreamEvent(error=resp.error)
+            return
+        if resp.content:
+            words = resp.content.split(" ")
+            for i, word in enumerate(words):
+                yield StreamEvent(delta=word if i == len(words) - 1 else word + " ")
+        yield StreamEvent(finish_reason=resp.finish_reason or "stop")
 
     async def check_health(self) -> Dict[str, Any]:
         if not self.api_key:
@@ -247,6 +314,7 @@ class GeminiProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> ProviderResponse:
         if not self.api_key:
             return ProviderResponse(
@@ -260,14 +328,29 @@ class GeminiProvider(ModelProvider):
 
         endpoint = f"{self.base_url}/models/{model_id}:generateContent"
         contents = []
-        if system_prompt:
-            contents.append({"role": "user", "parts": [{"text": f"System context: {system_prompt}"}]})
-        contents.append({"role": "user", "parts": [{"text": prompt}]})
+        sys_parts: List[str] = [system_prompt] if system_prompt else []
+        if messages:
+            sys_parts = []
+            for m in messages:
+                role = m["role"].strip().lower()
+                if role in ("system", "developer"):
+                    sys_parts.append(m["content"])
+                else:
+                    gemini_role = "model" if role == "assistant" else "user"
+                    contents.append({"role": gemini_role, "parts": [{"text": m["content"]}]})
+        if not contents:
+            contents.append({"role": "user", "parts": [{"text": prompt}]})
 
-        payload = {
+        generation_config: Dict[str, Any] = {"temperature": temperature}
+        if max_tokens is not None:
+            generation_config["maxOutputTokens"] = max_tokens
+
+        payload: Dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {"temperature": temperature},
+            "generationConfig": generation_config,
         }
+        if sys_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
 
         start_time = time.perf_counter()
         try:
@@ -310,13 +393,33 @@ class GeminiProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
-        resp = await self.generate(prompt, model_id, system_prompt, temperature, max_tokens)
+        resp = await self.generate(prompt, model_id, system_prompt, temperature, max_tokens, messages=messages)
         if resp.error:
             yield f"[{resp.error}]"
             return
         for word in resp.content.split(" "):
             yield word + " "
+
+    async def stream_events(
+        self,
+        prompt: str,
+        model_id: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        resp = await self.generate(prompt, model_id, system_prompt, temperature, max_tokens, messages=messages)
+        if resp.error:
+            yield StreamEvent(error=resp.error)
+            return
+        if resp.content:
+            words = resp.content.split(" ")
+            for i, word in enumerate(words):
+                yield StreamEvent(delta=word if i == len(words) - 1 else word + " ")
+        yield StreamEvent(finish_reason=resp.finish_reason or "stop")
 
     async def check_health(self) -> Dict[str, Any]:
         if not self.api_key:

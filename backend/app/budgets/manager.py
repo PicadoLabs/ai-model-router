@@ -7,6 +7,7 @@ from app.storage.models import BudgetRecord
 async def check_budget_threshold(
     session: AsyncSession,
     cost_to_add: float = 0.0,
+    commit: bool = True,
 ) -> Tuple[float, str]:
     """
     Checks current budget utilization percentage and determines intervention mode:
@@ -70,7 +71,8 @@ async def check_budget_threshold(
     if not updated_budget:
         return 0.0, "NORMAL"
 
-    await session.commit()
+    if commit:
+        await session.commit()
     current_spend, monthly_limit, mode = updated_budget
     monthly_limit = monthly_limit or 100.0
     percent = (current_spend / monthly_limit) * 100.0 if monthly_limit > 0 else 0.0
