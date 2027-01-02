@@ -1,7 +1,7 @@
 ﻿import time
 import httpx
-from typing import AsyncGenerator, Dict, Any, Optional
-from app.providers.base import ModelProvider, StreamEvent
+from typing import AsyncGenerator, Dict, Any, List, Optional
+from app.providers.base import ModelProvider, StreamEvent, build_chat_messages
 from app.models.schemas import ProviderResponse
 from app.config.settings import get_settings
 
@@ -31,22 +31,31 @@ class OllamaProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> ProviderResponse:
         real_model = self._strip_model_prefix(model_id)
-        endpoint = f"{self.base_url.rstrip('/')}/api/generate"
-        
-        payload: Dict[str, Any] = {
-            "model": real_model,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": temperature,
-            }
-        }
-        if system_prompt:
-            payload["system"] = system_prompt
+        options: Dict[str, Any] = {"temperature": temperature}
         if max_tokens:
-            payload["options"]["num_predict"] = max_tokens
+            options["num_predict"] = max_tokens
+
+        if messages:
+            endpoint = f"{self.base_url.rstrip('/')}/api/chat"
+            payload: Dict[str, Any] = {
+                "model": real_model,
+                "messages": build_chat_messages(prompt, system_prompt, messages),
+                "stream": False,
+                "options": options,
+            }
+        else:
+            endpoint = f"{self.base_url.rstrip('/')}/api/generate"
+            payload = {
+                "model": real_model,
+                "prompt": prompt,
+                "stream": False,
+                "options": options,
+            }
+            if system_prompt:
+                payload["system"] = system_prompt
 
         start_time = time.perf_counter()
         try:
@@ -57,7 +66,11 @@ class OllamaProvider(ModelProvider):
                 
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             
-            content = data.get("response", "")
+            content = (
+                (data.get("message") or {}).get("content", "")
+                if messages
+                else data.get("response", "")
+            )
             input_tokens = data.get("prompt_eval_count", max(1, len(prompt.split()) * 2))
             output_tokens = data.get("eval_count", max(1, len(content.split()) * 2))
             
@@ -94,21 +107,31 @@ class OllamaProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         real_model = self._strip_model_prefix(model_id)
-        endpoint = f"{self.base_url.rstrip('/')}/api/generate"
         options: Dict[str, Any] = {"temperature": temperature}
         if max_tokens is not None:
             options["num_predict"] = max_tokens
 
-        payload = {
-            "model": real_model,
-            "prompt": prompt,
-            "stream": True,
-            "options": options,
-        }
-        if system_prompt:
-            payload["system"] = system_prompt
+        if messages:
+            endpoint = f"{self.base_url.rstrip('/')}/api/chat"
+            payload: Dict[str, Any] = {
+                "model": real_model,
+                "messages": build_chat_messages(prompt, system_prompt, messages),
+                "stream": True,
+                "options": options,
+            }
+        else:
+            endpoint = f"{self.base_url.rstrip('/')}/api/generate"
+            payload = {
+                "model": real_model,
+                "prompt": prompt,
+                "stream": True,
+                "options": options,
+            }
+            if system_prompt:
+                payload["system"] = system_prompt
 
         try:
             async with httpx.AsyncClient(timeout=settings.PROVIDER_TIMEOUT_SECONDS) as client:
@@ -117,7 +140,11 @@ class OllamaProvider(ModelProvider):
                         if line:
                             import json
                             data = json.loads(line)
-                            chunk = data.get("response", "")
+                            chunk = (
+                                (data.get("message") or {}).get("content", "")
+                                if messages
+                                else data.get("response", "")
+                            )
                             if chunk:
                                 yield chunk
         except Exception as exc:
@@ -130,21 +157,31 @@ class OllamaProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         real_model = self._strip_model_prefix(model_id)
-        endpoint = f"{self.base_url.rstrip('/')}/api/generate"
         options: Dict[str, Any] = {"temperature": temperature}
         if max_tokens is not None:
             options["num_predict"] = max_tokens
 
-        payload: Dict[str, Any] = {
-            "model": real_model,
-            "prompt": prompt,
-            "stream": True,
-            "options": options,
-        }
-        if system_prompt:
-            payload["system"] = system_prompt
+        if messages:
+            endpoint = f"{self.base_url.rstrip('/')}/api/chat"
+            payload: Dict[str, Any] = {
+                "model": real_model,
+                "messages": build_chat_messages(prompt, system_prompt, messages),
+                "stream": True,
+                "options": options,
+            }
+        else:
+            endpoint = f"{self.base_url.rstrip('/')}/api/generate"
+            payload = {
+                "model": real_model,
+                "prompt": prompt,
+                "stream": True,
+                "options": options,
+            }
+            if system_prompt:
+                payload["system"] = system_prompt
 
         finish_reason: Optional[str] = None
         completed = False
@@ -160,7 +197,11 @@ class OllamaProvider(ModelProvider):
                         if data.get("error"):
                             yield StreamEvent(error=f"Ollama streaming error: {data['error']}")
                             return
-                        chunk = data.get("response", "")
+                        chunk = (
+                            (data.get("message") or {}).get("content", "")
+                            if messages
+                            else data.get("response", "")
+                        )
                         if chunk:
                             yield StreamEvent(delta=chunk)
                         if data.get("done"):
@@ -168,8 +209,9 @@ class OllamaProvider(ModelProvider):
                             completed = True
                             break
         except Exception as exc:
-            yield StreamEvent(error=f"Ollama streaming error: {str(exc) or type(exc).__name__}")
-            return
+            if not completed:
+                yield StreamEvent(error=f"Ollama streaming error: {str(exc) or type(exc).__name__}")
+                return
 
         if not completed:
             yield StreamEvent(

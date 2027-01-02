@@ -2,7 +2,7 @@
 import time
 import asyncio
 from dataclasses import dataclass
-from typing import AsyncGenerator, Dict, Any, Optional
+from typing import AsyncGenerator, Dict, Any, List, Optional
 from app.models.schemas import ProviderResponse
 
 
@@ -13,6 +13,25 @@ class StreamEvent:
     delta: str = ""
     finish_reason: Optional[str] = None
     error: Optional[str] = None
+
+
+def build_chat_messages(
+    prompt: str,
+    system_prompt: Optional[str] = None,
+    messages: Optional[List[Dict[str, str]]] = None,
+) -> List[Dict[str, str]]:
+    """
+    Build an OpenAI-style chat messages list.
+    Preserves caller-supplied role-tagged turns when `messages` is provided;
+    otherwise constructs a single user turn with an optional system message.
+    """
+    if messages:
+        return [{"role": m["role"], "content": m["content"]} for m in messages]
+    out: List[Dict[str, str]] = []
+    if system_prompt:
+        out.append({"role": "system", "content": system_prompt})
+    out.append({"role": "user", "content": prompt})
+    return out
 
 
 class ModelProvider(abc.ABC):
@@ -34,6 +53,7 @@ class ModelProvider(abc.ABC):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> ProviderResponse:
         """Execute a text generation call against the model provider."""
         pass
@@ -46,6 +66,7 @@ class ModelProvider(abc.ABC):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         """Stream generated response chunks."""
         pass
@@ -57,18 +78,22 @@ class ModelProvider(abc.ABC):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         """
         Stream structured events carrying deltas, terminal finish_reason, and explicit errors.
         Default implementation wraps `stream()` for adapters without custom metadata extraction.
         """
-        async for chunk in self.stream(
-            prompt=prompt,
-            model_id=model_id,
-            system_prompt=system_prompt,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        ):
+        kwargs: Dict[str, Any] = {
+            "prompt": prompt,
+            "model_id": model_id,
+            "system_prompt": system_prompt,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if messages is not None:
+            kwargs["messages"] = messages
+        async for chunk in self.stream(**kwargs):
             if chunk:
                 yield StreamEvent(delta=chunk)
         yield StreamEvent(finish_reason="stop")

@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analyzer.analyzer import analyze_request
+from app.analyzer.heuristics import estimate_tokens
 from app.api.routes import _publish_in_memory_traffic_event, db_model_to_meta
 from app.auth.rate_limiter import rate_limiter
 from app.auth.security import AuthContext, get_auth_context
@@ -257,6 +258,17 @@ def _estimate_stream_usage(
     prompt_tokens = max(1, len(combined_input) // 4)
     completion_tokens = max(1, len(content) // 4) if content else 0
     return prompt_tokens, completion_tokens
+
+
+def _build_provider_messages(messages: List[OpenAIChatMessage]) -> List[Dict[str, str]]:
+    """Preserve exact role-tagged turns for provider execution."""
+    out: List[Dict[str, str]] = []
+    for msg in messages:
+        role = msg.role.strip().lower()
+        text = _extract_text_content(msg.content).strip()
+        if text:
+            out.append({"role": role, "content": text})
+    return out
 
 
 def _extract_prompts(messages: List[OpenAIChatMessage]) -> Tuple[str, Optional[str]]:
@@ -512,6 +524,7 @@ async def create_openai_chat_completion(
     _validate_supported_options(req)
     _validate_messages(req.messages)
     prompt, system_prompt = _extract_prompts(req.messages)
+    provider_messages = _build_provider_messages(req.messages)
     include_usage = bool(req.stream and req.stream_options and req.stream_options.get("include_usage"))
     temperature = req.temperature if req.temperature is not None else 0.7
     effective_max_tokens = (
@@ -525,8 +538,11 @@ async def create_openai_chat_completion(
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created_ts = int(time.time())
 
-    # 1. Analyze Request
+    # 1. Analyze Request (include system/developer text in context_size so long-context
+    # filtering accounts for all input tokens forwarded to the provider)
     analysis = await analyze_request(prompt)
+    full_input_text = f"{system_prompt}\n{prompt}" if system_prompt else prompt
+    analysis.context_size = max(analysis.context_size, estimate_tokens(full_input_text))
 
     # 2. Fetch Active Models & Resolve Model / Policy
     res_m = await db.execute(select(ModelRecord).filter_by(is_active=True))
@@ -600,6 +616,7 @@ async def create_openai_chat_completion(
                     system_prompt=system_prompt,
                     temperature=temperature,
                     max_tokens=effective_max_tokens,
+                    messages=provider_messages,
                 ):
                     if event.error:
                         finish_reason = "error"
@@ -780,6 +797,7 @@ async def create_openai_chat_completion(
         system_prompt=system_prompt,
         temperature=temperature,
         max_tokens=effective_max_tokens,
+        messages=provider_messages,
     )
 
     total_latency_ms = (time.perf_counter() - t_start) * 1000.0

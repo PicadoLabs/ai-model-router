@@ -4,10 +4,15 @@ import os
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.exception_handlers import http_exception_handler
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from sse_starlette.sse import EventSourceResponse
 from sqlalchemy import select, desc
 
@@ -86,11 +91,12 @@ app.include_router(api_router)
 app.include_router(openai_router)
 
 
-@app.exception_handler(HTTPException)
-async def openai_v1_http_exception_handler(request: Request, exc: HTTPException):
+@app.exception_handler(StarletteHTTPException)
+async def openai_v1_http_exception_handler(request: Request, exc: StarletteHTTPException):
     """
     Return OpenAI-compatible `{"error": {...}}` envelopes at the response root for `/v1/*`
-    routes instead of FastAPI's default `{"detail": ...}` wrapper.
+    routes (covering both FastAPI HTTPExceptions and router-level 404/405 responses)
+    instead of FastAPI's default `{"detail": ...}` wrapper.
     """
     if request.url.path == "/v1" or request.url.path.startswith("/v1/"):
         if isinstance(exc.detail, dict) and "error" in exc.detail:
@@ -111,6 +117,32 @@ async def openai_v1_http_exception_handler(request: Request, exc: HTTPException)
             }
         return JSONResponse(status_code=exc.status_code, content=payload, headers=exc.headers)
     return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def openai_v1_validation_exception_handler(request: Request, exc: RequestValidationError):
+    """Return OpenAI-compatible `{"error": {...}}` envelopes for `/v1/*` schema validation errors."""
+    if request.url.path == "/v1" or request.url.path.startswith("/v1/"):
+        errors = exc.errors()
+        message = "; ".join(
+            f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}" for err in errors
+        )
+        first_param = None
+        if errors and errors[0].get("loc"):
+            loc = [str(part) for part in errors[0]["loc"] if part != "body"]
+            first_param = ".".join(loc) if loc else None
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": message,
+                    "type": "invalid_request_error",
+                    "param": first_param,
+                    "code": None,
+                }
+            },
+        )
+    return await request_validation_exception_handler(request, exc)
 
 
 # The live traffic SSE stream endpoint is provided by api_router (/api/traffic/stream).

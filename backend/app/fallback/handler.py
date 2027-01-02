@@ -1,7 +1,7 @@
 import re
 import asyncio
 import logging
-from typing import List, Optional, Tuple, Any
+from typing import List, Optional, Tuple, Any, Dict
 from app.models.schemas import ProviderResponse, ModelMetadata
 from app.providers.registry import provider_registry
 from app.fallback.circuit_breaker import circuit_breaker
@@ -61,6 +61,7 @@ async def _invoke_provider(
     temperature: float,
     stage: str,
     max_tokens: Optional[int] = None,
+    messages: Optional[List[Dict[str, str]]] = None,
 ) -> ProviderResponse:
     try:
         kwargs: dict[str, Any] = {
@@ -71,6 +72,8 @@ async def _invoke_provider(
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
+        if messages is not None:
+            kwargs["messages"] = messages
         return await provider.generate(**kwargs)
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -103,6 +106,7 @@ async def execute_with_fallback(
     temperature: float = 0.7,
     max_retries: int = 1,
     max_tokens: Optional[int] = None,
+    messages: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[ProviderResponse, bool, Optional[str], Optional[str]]:
     """
     Executes model generation with configurable retries and fallback hierarchy.
@@ -137,6 +141,7 @@ async def execute_with_fallback(
                 temperature=temperature,
                 stage="primary",
                 max_tokens=max_tokens,
+                messages=messages,
             )
 
             if not resp.error and resp.finish_reason != "error":
@@ -187,6 +192,7 @@ async def execute_with_fallback(
                 temperature=temperature,
                 stage="fallback",
                 max_tokens=max_tokens,
+                messages=messages,
             )
             if not fb_resp.error and fb_resp.finish_reason != "error":
                 circuit_breaker.record_success(fb_provider_id)
@@ -213,6 +219,7 @@ async def execute_with_fallback(
             temperature=temperature,
             stage="emergency_mock",
             max_tokens=max_tokens,
+            messages=messages,
         )
         return emergency_resp, True, original_model, f"Emergency fallback triggered due to: {fallback_reason}"
 

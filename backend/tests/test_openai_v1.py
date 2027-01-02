@@ -630,7 +630,9 @@ async def test_v1_streaming_completes_half_open_circuit_breaker_probe():
         async def stream(self, prompt, model_id, system_prompt=None, temperature=0.7, max_tokens=None):
             yield "recovered"
 
-        async def stream_events(self, prompt, model_id, system_prompt=None, temperature=0.7, max_tokens=None):
+        async def stream_events(
+            self, prompt, model_id, system_prompt=None, temperature=0.7, max_tokens=None, messages=None
+        ):
             nonlocal saw_pending_during_stream
             saw_pending_during_stream = circuit_breaker.half_open_pending.get(probe_provider_id) is True
             yield StreamEvent(delta="recovered")
@@ -695,5 +697,115 @@ async def test_v1_streaming_completes_half_open_circuit_breaker_probe():
             async with AsyncSessionLocal() as session:
                 await session.execute(delete(ModelRecord).where(ModelRecord.id == probe_model_id))
                 await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_v1_preserves_multi_turn_message_roles_to_provider(monkeypatch):
+    mock_provider = provider_registry.get_provider("mock")
+    captured_non_stream = []
+    captured_stream = []
+
+    orig_generate = mock_provider.generate
+    orig_stream_events = mock_provider.stream_events
+
+    async def spy_generate(*args, **kwargs):
+        captured_non_stream.append(kwargs.get("messages"))
+        return await orig_generate(*args, **kwargs)
+
+    async def spy_stream_events(*args, **kwargs):
+        captured_stream.append(kwargs.get("messages"))
+        yield StreamEvent(delta="ok")
+        yield StreamEvent(finish_reason="stop")
+
+    monkeypatch.setattr(mock_provider, "generate", spy_generate)
+    monkeypatch.setattr(mock_provider, "stream_events", spy_stream_events)
+
+    multi_turn = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "My name is Ada."},
+        {"role": "assistant", "content": "Hello Ada!"},
+        {"role": "user", "content": "What is my name?"},
+    ]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/v1/chat/completions",
+            json={"model": "mock-fast", "messages": multi_turn},
+        )
+        assert res.status_code == 200
+        assert captured_non_stream == [multi_turn]
+
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={"model": "mock-fast", "messages": multi_turn, "stream": True},
+        ) as sres:
+            assert sres.status_code == 200
+            async for _ in sres.aiter_lines():
+                pass
+        assert captured_stream == [multi_turn]
+
+    if _background_tasks:
+        await asyncio.gather(*list(_background_tasks))
+    monkeypatch.setattr(mock_provider, "stream_events", orig_stream_events)
+
+
+@pytest.mark.asyncio
+async def test_v1_context_window_analysis_includes_system_prompt():
+    # 160,000 chars (~40,000 tokens) exceeds mock-fast's 32,768 context window
+    huge_system = "Reference document text. " * 6400
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [
+                    {"role": "system", "content": huge_system},
+                    {"role": "user", "content": "Hi"},
+                ],
+            },
+        )
+        assert res.status_code == 200
+        req_id = res.headers["X-Model-Router-Request-Id"]
+
+    async with AsyncSessionLocal() as session:
+        req_rec = (
+            await session.execute(select(RequestRecord).filter_by(request_id=req_id))
+        ).scalar_one_or_none()
+        dec_rec = (
+            await session.execute(select(RoutingDecisionRecord).filter_by(request_id=req_id))
+        ).scalar_one_or_none()
+        assert req_rec is not None
+        assert req_rec.context_size >= 39000
+        assert dec_rec is not None
+        # mock-fast (32768 window) must have been rejected due to system_prompt context size
+        assert "mock-fast" in (dec_rec.rejected_candidates or {})
+
+
+@pytest.mark.asyncio
+async def test_v1_framework_errors_return_openai_envelope():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Body validation error (empty messages list -> 422 RequestValidationError)
+        res_val = await client.post(
+            "/v1/chat/completions",
+            json={"model": "mock-fast", "messages": []},
+        )
+        assert res_val.status_code == 422
+        val_body = res_val.json()
+        assert "detail" not in val_body
+        assert val_body["error"]["type"] == "invalid_request_error"
+        assert "messages" in val_body["error"]["message"]
+
+        # 2. Unknown /v1 route (Starlette HTTPException 404)
+        res_404 = await client.post("/v1/embeddings", json={"input": "hello"})
+        assert res_404.status_code == 404
+        body_404 = res_404.json()
+        assert "detail" not in body_404
+        assert "error" in body_404
+        assert body_404["error"]["message"]
+
 
 

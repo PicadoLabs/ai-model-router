@@ -1,6 +1,6 @@
 ﻿import asyncio
 import time
-from typing import AsyncGenerator, Dict, Any, Optional
+from typing import AsyncGenerator, Dict, Any, List, Optional
 from app.providers.base import ModelProvider
 from app.models.schemas import ProviderResponse
 
@@ -21,6 +21,7 @@ class MockProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> ProviderResponse:
         start_time = time.perf_counter()
         
@@ -92,6 +93,7 @@ class MockProvider(ModelProvider):
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         resp = await self.generate(prompt, model_id, system_prompt, temperature, max_tokens)
         chunks = resp.content.split(" ")
