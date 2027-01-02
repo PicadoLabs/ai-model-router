@@ -3,10 +3,11 @@ import json
 import os
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sse_starlette.sse import EventSourceResponse
 from sqlalchemy import select, desc
 
@@ -83,6 +84,33 @@ setup_cors(app)
 
 app.include_router(api_router)
 app.include_router(openai_router)
+
+
+@app.exception_handler(HTTPException)
+async def openai_v1_http_exception_handler(request: Request, exc: HTTPException):
+    """
+    Return OpenAI-compatible `{"error": {...}}` envelopes at the response root for `/v1/*`
+    routes instead of FastAPI's default `{"detail": ...}` wrapper.
+    """
+    if request.url.path == "/v1" or request.url.path.startswith("/v1/"):
+        if isinstance(exc.detail, dict) and "error" in exc.detail:
+            payload = exc.detail
+        else:
+            error_type = (
+                "authentication_error"
+                if exc.status_code == 401
+                else ("rate_limit_error" if exc.status_code == 429 else "invalid_request_error")
+            )
+            payload = {
+                "error": {
+                    "message": str(exc.detail),
+                    "type": error_type,
+                    "param": None,
+                    "code": None,
+                }
+            }
+        return JSONResponse(status_code=exc.status_code, content=payload, headers=exc.headers)
+    return await http_exception_handler(request, exc)
 
 
 # The live traffic SSE stream endpoint is provided by api_router (/api/traffic/stream).

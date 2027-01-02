@@ -247,9 +247,14 @@ def _extract_text_content(content: Union[str, List[Dict[str, Any]], None]) -> st
     return "\n".join(part["text"] for part in content)
 
 
-def _estimate_stream_usage(prompt: str, content: str) -> Tuple[int, int]:
+def _estimate_stream_usage(
+    prompt: str,
+    content: str,
+    system_prompt: Optional[str] = None,
+) -> Tuple[int, int]:
     """Estimate (prompt_tokens, completion_tokens) for streamed responses (~4 chars/token)."""
-    prompt_tokens = max(1, len(prompt) // 4)
+    combined_input = f"{system_prompt}\n{prompt}" if system_prompt else prompt
+    prompt_tokens = max(1, len(combined_input) // 4)
     completion_tokens = max(1, len(content) // 4) if content else 0
     return prompt_tokens, completion_tokens
 
@@ -313,6 +318,7 @@ async def _finalize_stream_telemetry(
     req_id: str,
     auth: AuthContext,
     prompt: str,
+    system_prompt: Optional[str] = None,
     analysis: Any,
     decision: Any,
     policy_name: str,
@@ -342,7 +348,9 @@ async def _finalize_stream_telemetry(
                 base_cost = 0.0
                 saved_cost = 0.0
             else:
-                in_tok, out_tok = _estimate_stream_usage(prompt, full_content)
+                in_tok, out_tok = _estimate_stream_usage(
+                    prompt, full_content, system_prompt=system_prompt
+                )
                 actual_meta = next((m for m in models if m.id == model_id), target_meta)
                 cost_in = actual_meta.cost_per_input_token if actual_meta else 0.0
                 cost_out = actual_meta.cost_per_output_token if actual_meta else 0.0
@@ -685,7 +693,9 @@ async def create_openai_chat_completion(
                 }
                 yield f"data: {json.dumps(final_chunk)}\n\n"
                 if include_usage:
-                    prompt_tokens, completion_tokens = _estimate_stream_usage(prompt, full_content)
+                    prompt_tokens, completion_tokens = _estimate_stream_usage(
+                        prompt, full_content, system_prompt=system_prompt
+                    )
                     usage_chunk = {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -732,6 +742,7 @@ async def create_openai_chat_completion(
                         req_id=req_id,
                         auth=auth,
                         prompt=prompt,
+                        system_prompt=system_prompt,
                         analysis=analysis,
                         decision=decision,
                         policy_name=policy_name,

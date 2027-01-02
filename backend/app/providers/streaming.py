@@ -64,9 +64,13 @@ async def iter_openai_compatible_stream_events(
                     if choice.get("finish_reason"):
                         finish_reason = choice["finish_reason"]
                         completed = True
+                        break
     except Exception as exc:
-        yield StreamEvent(error=f"{provider_label} streaming error: {str(exc) or type(exc).__name__}")
-        return
+        if not completed:
+            yield StreamEvent(
+                error=f"{provider_label} streaming error: {str(exc) or type(exc).__name__}"
+            )
+            return
 
     if not completed:
         yield StreamEvent(error=f"{provider_label} streaming error: {PREMATURE_EOF_MESSAGE}")

@@ -446,6 +446,12 @@ async def test_v1_rejects_unsupported_message_parts_and_roles():
             },
         )
         assert res_img.status_code == 400
+        img_body = res_img.json()
+        assert "detail" not in img_body
+        assert "error" in img_body
+        assert img_body["error"]["type"] == "invalid_request_error"
+        assert img_body["error"]["code"] == "unsupported_parameter"
+        assert img_body["error"]["param"] == "messages[0].content[1]"
 
         # Unsupported role ('tool') must be rejected
         res_role = await client.post(
@@ -458,35 +464,74 @@ async def test_v1_rejects_unsupported_message_parts_and_roles():
             },
         )
         assert res_role.status_code == 400
+        role_body = res_role.json()
+        assert "detail" not in role_body
+        assert role_body["error"]["code"] == "unsupported_parameter"
 
 
 @pytest.mark.asyncio
 async def test_v1_stream_options_include_usage_emits_usage_chunk():
     transport = ASGITransport(app=app)
+    long_system = "System instructions. " * 200  # ~4200 chars -> >1000 tokens
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         async with client.stream(
             "POST",
             "/v1/chat/completions",
             json={
                 "model": "mock-fast",
-                "messages": [{"role": "user", "content": "Stream with usage"}],
+                "messages": [
+                    {"role": "system", "content": long_system},
+                    {"role": "user", "content": "Hi"},
+                ],
                 "stream": True,
                 "stream_options": {"include_usage": True},
             },
         ) as sres:
             assert sres.status_code == 200
+            req_id = sres.headers["X-Model-Router-Request-Id"]
             chunks = []
             async for line in sres.aiter_lines():
                 if line.startswith("data: ") and not line.endswith("[DONE]"):
                     chunks.append(json.loads(line[6:]))
             assert chunks[-1]["choices"] == []
             usage = chunks[-1]["usage"]
-            assert usage["prompt_tokens"] >= 1
+            assert usage["prompt_tokens"] >= 1000
             assert usage["completion_tokens"] >= 1
             assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
 
     if _background_tasks:
         await asyncio.gather(*list(_background_tasks))
+
+    async with AsyncSessionLocal() as session:
+        req_rec = (
+            await session.execute(select(RequestRecord).filter_by(request_id=req_id))
+        ).scalar_one_or_none()
+        assert req_rec is not None
+        assert req_rec.input_tokens == usage["prompt_tokens"]
+
+
+@pytest.mark.asyncio
+async def test_stream_events_stops_reading_after_terminal_finish_reason():
+    from unittest.mock import patch
+    import httpx
+    from app.providers.deepseek_provider import DeepSeekProvider
+
+    class _ResetAfterTerminalStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+            raise httpx.ReadError("connection reset after terminal frame")
+
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, stream=_ResetAfterTerminalStream())
+    )
+    with patch("httpx.AsyncClient", return_value=httpx.AsyncClient(transport=transport)):
+        p = DeepSeekProvider(api_key="test-key")
+        events = [e async for e in p.stream_events(prompt="hi", model_id="m")]
+
+    assert [e.delta for e in events if e.delta] == ["hello"]
+    assert events[-1].finish_reason == "length"
+    assert events[-1].error is None
 
 
 @pytest.mark.asyncio
