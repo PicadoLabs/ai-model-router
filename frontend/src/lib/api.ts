@@ -1,22 +1,17 @@
 ﻿const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
-// Keep user-entered admin API keys in memory instead of clear-text browser storage
-let storedApiKeyOverride: string | null = null;
+// Keep user-entered admin API keys in memory only (never embed via VITE_* or persist in localStorage)
+let storedApiKey: string = '';
 
 export function getApiUrl(endpoint: string): string {
   return endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint}`;
 }
 
 export function getStoredApiKey(): string {
-  // Distinguish "explicitly cleared" ("") from "no saved override" (null)
-  if (storedApiKeyOverride !== null) {
-    return storedApiKeyOverride;
-  }
-  return (import.meta.env.VITE_API_KEY || '').trim();
+  return storedApiKey;
 }
 
 export function setStoredApiKey(key: string): boolean {
-  // Store even an empty string so clearing explicitly disables any VITE_API_KEY fallback
-  storedApiKeyOverride = key.trim();
+  storedApiKey = key.trim();
   return true;
 }
 
