@@ -473,26 +473,26 @@ def create_admin_key(
             session.add(record)
             await session.commit()
 
-            payload = {
+            metadata = {
                 "id": record.id,
                 "name": record.name,
                 "workspace_id": record.workspace_id,
                 "is_admin": record.is_admin,
                 "key_prefix": record.key_prefix,
-                "key": raw_key,
             }
 
             if json_output:
-                sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+                sys.stdout.write(json.dumps({**metadata, "key": raw_key}, indent=2) + "\n")
             else:
                 console.print(Panel.fit(
-                    f"[bold cyan]ID:[/bold cyan] {payload['id']}\n"
-                    f"[bold cyan]Workspace:[/bold cyan] {payload['workspace_id']}\n"
+                    f"[bold cyan]ID:[/bold cyan] {metadata['id']}\n"
+                    f"[bold cyan]Workspace:[/bold cyan] {metadata['workspace_id']}\n"
                     f"[bold cyan]Role:[/bold cyan] Administrator\n"
-                    f"[bold green]API Key (save now — shown once):[/bold green]\n{payload['key']}",
+                    f"[bold cyan]Prefix:[/bold cyan] {metadata['key_prefix']}",
                     title="ADMIN API KEY PROVISIONED",
                     border_style="green",
                 ))
+                sys.stdout.write(f"API Key (save now — shown once): {raw_key}\n")
 
     asyncio.run(_provision())
 
