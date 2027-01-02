@@ -1,32 +1,23 @@
 ﻿const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
-const API_KEY_STORAGE_KEY = 'model_router_api_key';
+// Keep user-entered admin API keys in memory instead of clear-text browser storage
+let storedApiKeyOverride: string | null = null;
 
 export function getApiUrl(endpoint: string): string {
   return endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint}`;
 }
 
 export function getStoredApiKey(): string {
-  try {
-    const stored = typeof window !== 'undefined' ? window.localStorage.getItem(API_KEY_STORAGE_KEY) : null;
-    // Distinguish "explicitly cleared" ("") from "no saved override" (null)
-    if (stored !== null) {
-      return stored.trim();
-    }
-  } catch {
-    // Ignore storage access errors in restricted environments
+  // Distinguish "explicitly cleared" ("") from "no saved override" (null)
+  if (storedApiKeyOverride !== null) {
+    return storedApiKeyOverride;
   }
   return (import.meta.env.VITE_API_KEY || '').trim();
 }
 
 export function setStoredApiKey(key: string): boolean {
-  try {
-    if (typeof window === 'undefined') return false;
-    // Persist even an empty string so clearing explicitly disables any VITE_API_KEY fallback
-    window.localStorage.setItem(API_KEY_STORAGE_KEY, key.trim());
-    return true;
-  } catch {
-    return false;
-  }
+  // Store even an empty string so clearing explicitly disables any VITE_API_KEY fallback
+  storedApiKeyOverride = key.trim();
+  return true;
 }
 
 export async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> {
